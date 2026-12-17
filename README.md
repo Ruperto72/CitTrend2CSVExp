@@ -15,7 +15,8 @@ filters, and plausibility checks skip garbage and zeros in the trend files.
 2. Copy the export folder (`csv_folder`, including its subfolder `Event`) to the
    new server, e.g. to `D:\Trendexport`.
 3. **New server:** add `TrnImportCSV.ci` to the project, compile, create the trend
-   tags and verify the table order with a test trend (see below).
+   tags and, if you import event trends, verify their table order with a test
+   trend (see below).
 4. Import everything with one call, in a task:
    `TaskNew("BatchTrnImportCSVFolder", "^"D:\Trendexport^"", 0);`
    If the import is aborted, run the same call again: imported files are skipped.
@@ -110,7 +111,7 @@ regional settings.
 
 1. Adjust the settings at the top of `TrnImportCSV.ci`, add it to the project and compile.
 2. Create the trend tags in the new project (same names as in the CSV headers).
-3. **Verify the table order first** with a test trend, see below.
+3. **Event trends:** verify the table order first with a test trend, see below.
 4. Run the import in a task, as a user with the trends' privilege. One call
    imports the export folder as periodic trends and its subfolder `Event` as
    event trends:
@@ -161,8 +162,9 @@ MODULE variables in the "Settings" section at the top of `TrnImportCSV.ci`
 
 ### Verifying the table order
 
-The trend functions' table order could not be verified without a server.
-Write a known pattern to a periodic test trend (10 s period):
+The table order (`ciNewestFirst = 1`) is verified for periodic trends on a Plant SCADA
+server; for event trends it is not verified yet. To test, write a known pattern to a
+test trend (10 s period):
 
 ```cicode
 TaskNew("TrnImportCSVTest", "^"TEST_IMPORT^",10,^"2026-12-16 08:00:00^",0", 0);

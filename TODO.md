@@ -15,12 +15,14 @@
 
 ## Verify on a Plant SCADA server
 
-- [ ] Table order of `TrnSetTable` / `TrnEventSetTableMS` with `TrnImportCSVTest`
+- [x] Table order of `TrnSetTable` (periodic): `ciNewestFirst = 1` verified
+  2026-12-17 with a real batch import (values at the correct times).
+- [ ] Table order of `TrnEventSetTableMS` (event) with `TrnImportCSVTest`
   (`ciNewestFirst`, see README). If the result is "3, 2, 1 at the correct times",
-  the `Time` argument in `_TrnFlush` must be the oldest sample with the table
-  oldest first.
-- [ ] Signatures: `TrnSetTable(Tag, Time, Period, Length, Table, Milliseconds)`,
-  `TrnEventSetTableMS(Tag, EventNo, Period, Length, Table, TimeTable, MSTable)`.
+  the table must be passed oldest first for event trends.
+- [x] Signature `TrnSetTable(Tag, Time, Period, Length, Table, Milliseconds)`:
+  works (verified 2026-12-17).
+- [ ] Signature `TrnEventSetTableMS(Tag, EventNo, Period, Length, Table, TimeTable, MSTable)`.
 - [ ] Whether the `Period` argument of `TrnSetTable` accepts fractions of a second
   (sub-second trends).
 - [ ] What `TrnSetTable` does when the block spacing differs from the trend's
@@ -29,7 +31,7 @@
   always uses `.` as decimal separator.
 - [ ] Whether `TrnSetTable` overwrites existing samples, so that re-importing an
   aborted periodic file (no `.done` marker) gives no duplicates.
-- [ ] Compile `TrnImportCSV.ci` (never compiled yet).
+- [x] Compile `TrnImportCSV.ci` (compiled and run on a server 2026-12-17).
 
 ## Verify against real Citect data
 
@@ -44,5 +46,5 @@
 
 - [ ] Automated tests with synthetic trend files (generator used during
   development was not kept in the project).
-- [ ] Larger import blocks (`ciBlockSize`, the six module arrays) once the table
-  order is verified.
+- [ ] Larger import blocks (`ciBlockSize`, the six module arrays); the table order
+  is verified for periodic trends.

@@ -30,12 +30,13 @@
 // consists of consecutive samples with the same spacing; gaps (e.g. removed
 // <NA>/<GATED>) or a changed spacing start a new block.
 //
-// TABLE ORDER - verify before the full import:
+// TABLE ORDER:
 //   ciNewestFirst = 1: Table[0] is the newest value and Time is its timestamp; older values follow.
 //   ciNewestFirst = 0: Table[0] is the oldest value and Time is its timestamp.
-// Run TrnImportCSVTest("<test trend>") in a task and look at the trend: the
+// ciNewestFirst = 1 is verified for periodic trends (TrnSetTable) on a Plant SCADA server.
+// Event trends (TrnEventSetTableMS) are not verified yet: run
+// TrnImportCSVTest("<test trend>", 10, "", 1) in a task and look at the trend: the
 // values 1, 2, 3 should appear in rising order (1 oldest) one hour back.
-// If the order is reversed, set ciNewestFirst = 0 and recompile.
 
 MODULE INT  ciNewestFirst = 1;
 MODULE INT  ciBlockSize = 1000;
