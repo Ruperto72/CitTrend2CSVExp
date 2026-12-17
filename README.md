@@ -1,4 +1,4 @@
-# Citect Trend Export / Import
+# CitTrend2CSVExp
 
 Exports Citect / Plant SCADA trend history (`.HST` master files and their numbered
 data files `.001`, `.002`, ...) to CSV, and imports those CSV files into trends on a
