@@ -1,6 +1,7 @@
 # CLAUDE.md
 
-Citect / Plant SCADA trend migration: `trend_export.py` exports `.HST` trend history
+CitTrend2CSVExp (GitHub: `Ruperto72/CitTrend2CSVExp`), Citect / Plant SCADA trend
+migration: `trend_export.py` exports `.HST` trend history
 to CSV, `TrnImportCSV.ci` imports the CSV into trends on a new Plant SCADA server.
 User documentation: `README.md`. Open items: `TODO.md` (keep it updated).
 
