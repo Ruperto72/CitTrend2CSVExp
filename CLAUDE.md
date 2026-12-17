@@ -4,8 +4,8 @@ Citect / Plant SCADA trend migration: `trend_export.py` exports `.HST` trend his
 to CSV, `TrnImportCSV.ci` imports the CSV into trends on a new Plant SCADA server.
 User documentation: `README.md`. Open items: `TODO.md` (keep it updated).
 
-The export is a port of the VB6 tool in the parent folder (`../*.cls`, `../*.bas`,
-`../Reader.frm`). That source is the reference for the binary file formats.
+The binary file formats are documented by the parsing code in `trend_export.py`
+(`MASTER_FMT`, `_header_struct`, `DataFile`) and the notes below.
 
 ## Conventions
 
@@ -22,13 +22,22 @@ The export is a port of the VB6 tool in the parent folder (`../*.cls`, `../*.bas
 - Import settings: MODULE variables in the "Settings" section of
   `TrnImportCSV.ci` (no ini file). New settings go there and into the README table.
 
-## File format notes (from the VB6 source)
+## File format notes
 
-- VB6 `Get` reads UDTs packed: use little-endian `struct` formats without padding.
-- 8-byte times are 100 ns ticks since 1601-01-01 UTC (VB reads them as Currency,
-  i.e. ms). 2-byte times are Citect seconds since 1970.
+- Headers are packed: use little-endian `struct` formats without padding.
+- 8-byte times are 100 ns ticks since 1601-01-01 UTC. 2-byte times are Citect
+  seconds since 1970.
 - `<NA>` / `<GATED>` are special bit patterns (8-byte) or -32001 / -32002 (2-byte).
 - Version field of a data file is at byte offset 138.
+
+## Output layout
+
+- `trend_export.py` writes periodic trends to the export folder and event trends to
+  its subfolder `Event` (`EVENT_SUBFOLDER`). `BatchTrnImportCSVFolder` with the
+  default `bEventTrend = -1` relies on this layout (`csEventFolder`): change both
+  sides together.
+- The import writes a `<file>.csv.done` marker after a complete import and skips
+  files that have one.
 
 ## Cicode notes
 
@@ -41,7 +50,7 @@ The export is a port of the VB6 tool in the parent folder (`../*.cls`, `../*.bas
 ## Testing
 
 - No automated tests yet. During development, synthetic HST/data files were
-  generated with Python `struct` (packed headers as in the VB6 UDTs) to cover
+  generated with Python `struct` (packed headers as parsed in `trend_export.py`) to cover
   2-/8-byte, periodic/event, garbage and zeros. Put test files in a temp folder,
   never in the project.
 - Run tests with the embedded Python too: `trend_export.bat ...`.

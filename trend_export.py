@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Citect Trend Export Batch - Python port of CitectBatchTrnExportCSV v1.1.2.
+"""Citect Trend Export.
 
-Exports Citect trend history (.HST master + numbered data files) to CSV,
-one CSV per trend, all written to one export folder. Settings in trend_export.ini.
+Exports Citect trend history (.HST master + numbered data files) to CSV, one CSV per
+trend: periodic trends in the export folder, event trends in its subfolder Event.
+Settings in trend_export.ini.
 """
 
 import argparse
@@ -30,8 +31,9 @@ EIGHT_BYTE_VERSIONS = (EIGHT_BYTE_V531, EIGHT_BYTE_V600)
 
 PERIODIC_TREND = 0
 EVENT_TREND = 4
+EVENT_SUBFOLDER = "Event"       # event trend CSVs, see BatchTrnImportCSVFolder
 
-# 8-byte <NA>/<GATED> are stored as int64 bit patterns (VB Currency constants * 10000)
+# 8-byte <NA>/<GATED> are stored as int64 bit patterns
 INVALID_DATA8 = -75058848482373
 GATED_DATA8 = -93823560602966
 INVALID_DATA2 = -32001
@@ -275,7 +277,7 @@ class DataFile:
     def _sample_bytes(self):
         size = self.sample_size
         payload = self.data[self.header_size:]
-        # VB assigns the Double quotient to a Long (banker's rounding) and reads past EOF as zeros
+        # Sample count rounded half to even; a short last sample is padded with zeros
         count = round(len(payload) / size)
         need = count * size
         if len(payload) < need:
@@ -329,11 +331,11 @@ def sample8(value, bits):
 
 
 def format_value(value):
-    return str(value) if isinstance(value, int) else vb_cstr(value)
+    return str(value) if isinstance(value, int) else format_double(value)
 
 
-def vb_cstr(x):
-    """Mimic VB6 CStr(Double): 15 significant digits, '.' as decimal separator."""
+def format_double(x):
+    """15 significant digits, '.' as decimal separator."""
     if x != x:
         return "NaN"
     if x in (float("inf"), float("-inf")):
@@ -692,7 +694,7 @@ def load_ini(ini_path):
         "keep_na_gated": _ini_bool(cfg, "include_na_gated", ini_path),
         "date_format": cfg.get("date_format", "").strip() or None,
         "cicode": path(cfg["cicode_file"]) if cfg.get("cicode_file", "").strip() else None,
-        "existing": cfg.get("existing_files", "ask").strip().lower() or "ask",
+        "existing": cfg.get("existing_files", "overwrite").strip().lower() or "overwrite",
         "include": split_patterns(cfg.get("include", "")),
         "exclude": split_patterns(cfg.get("exclude", "")),
         "checks": load_checks(parser, ini_path),
@@ -711,12 +713,13 @@ def main(argv=None):
     p.add_argument("inputs", nargs="*", help=".HST files, folders (searched recursively) or wildcard patterns "
                                              "(default: hst_folder in the ini file)")
     p.add_argument("--ini", metavar="FILE", help="ini file other than trend_export.ini next to the script")
-    p.add_argument("-o", "--output-dir", help="folder for all CSV files (default: csv_folder in the ini file, "
+    p.add_argument("-o", "--output-dir", help="folder for the CSV files, event trends go to its subfolder "
+                                              f"{EVENT_SUBFOLDER} (default: csv_folder in the ini file, "
                                               "otherwise export next to the script)")
     p.add_argument("--utc", action="store_true", help="write timestamps in UTC (default: local time)")
     p.add_argument("--keep-na-gated", action="store_true", help="include <NA> and <GATED> samples")
     p.add_argument("--no-checks", action="store_true",
-                   help="disable all plausibility checks ([Checks] in the ini file), like the original tool")
+                   help="disable all plausibility checks ([Checks] in the ini file)")
     p.add_argument("--date-format", help="strftime format for the date (default: %%Y-%%m-%%d)")
     p.add_argument("--cicode", metavar="FILE", help="generate a Cicode file with TrnImportCSV() calls")
     p.add_argument("-i", "--include", action="append", metavar="PATTERN",
@@ -748,7 +751,7 @@ def main(argv=None):
     a.keep_na_gated = a.keep_na_gated or ini.get("keep_na_gated", False)
     date_format = a.date_format or ini.get("date_format") or "%Y-%m-%d"
     a.cicode = a.cicode or ini.get("cicode")
-    existing = ini.get("existing", "ask")
+    existing = ini.get("existing", "overwrite")
 
     for d in inputs:
         if not any(ch in d for ch in "*?[") and not os.path.exists(d):
@@ -774,6 +777,7 @@ def main(argv=None):
     hst_files = [path for path, _ in entries]
     out_names = [name_by_path[path] for path in hst_files]
     a.output_dir = output_dir
+    event_dir = os.path.join(a.output_dir, EVENT_SUBFOLDER)
     os.makedirs(a.output_dir, exist_ok=True)
     print(f"{len(hst_files)} trends found, exporting to {os.path.abspath(a.output_dir)}", file=sys.stderr)
 
@@ -812,7 +816,10 @@ def main(argv=None):
                 print(f"  ERROR: file does not exist: {hst}", file=sys.stderr)
                 errors += 1
                 continue
-            csv_path = os.path.join(a.output_dir, out_names[i - 1])
+            is_event = trend_is_event(hst, checks)
+            if is_event:
+                os.makedirs(event_dir, exist_ok=True)
+            csv_path = os.path.join(event_dir if is_event else a.output_dir, out_names[i - 1])
             if os.path.exists(csv_path):
                 try:
                     if state["mode"] is None and not sys.stdin.isatty():
@@ -829,7 +836,13 @@ def main(argv=None):
                     kept.append((hst, csv_path))
                     continue
             try:
-                n, warnings, is_event = export_trend(hst, csv_path, not a.keep_na_gated, fmt_time, checks)
+                n, warnings, exported_event = export_trend(hst, csv_path, not a.keep_na_gated, fmt_time, checks)
+                if exported_event != bool(is_event):
+                    # the first readable data file differed from the first one that passed the header checks
+                    os.makedirs(event_dir, exist_ok=True)
+                    moved = os.path.join(event_dir if exported_event else a.output_dir, out_names[i - 1])
+                    os.replace(csv_path, moved)
+                    csv_path, is_event = moved, exported_event
             except (TrendError, OSError) as e:
                 print(f"  ERROR during export: {e}", file=sys.stderr)
                 errors += 1

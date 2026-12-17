@@ -33,9 +33,7 @@
 
 ## Verify against real Citect data
 
-- [x] Compare the export of a real trend with the original VB6 tool. Done
-  2026-12-17 (a real periodic trend): identical output.
-- [ ] Periodic files: samples are limited to `FilePointer` (inherited from VB6).
+- [ ] Periodic files: samples are limited to `FilePointer`.
   If `FilePointer` is the 0-based index of the newest sample, the last sample of
   each data file is lost.
 - [ ] `check_file_time_range`: assumes header `EndTime` is the latest possible
@@ -46,7 +44,5 @@
 
 - [ ] Automated tests with synthetic trend files (generator used during
   development was not kept in the project).
-- [ ] `BatchTrnImportCSVFolder` could detect the trend type itself instead of the
-  `bEventTrend` argument (e.g. a type marker in the CSV or the generated Cicode).
 - [ ] Larger import blocks (`ciBlockSize`, the six module arrays) once the table
   order is verified.

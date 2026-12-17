@@ -11,7 +11,9 @@
 //  - The trend tags must exist in the new project (same name as in the CSV header,
 //    or pass a new name with TrnImportCSVTag()).
 //  - Run in a task (the trend functions block), as a user with the trend's privilege:
-//        TaskNew("BatchTrnImportCSVFolder", "^"D:\Trendexport^",0", 0);
+//        TaskNew("BatchTrnImportCSVFolder", "^"D:\Trendexport^"", 0);
+//    This imports the folder as periodic trends and its subfolder Event as event trends
+//    (the layout trend_export.py writes).
 //    Abort: TrnImportCSVAbort(). Only one import can run at a time; if an import task was
 //    killed, clear the lock with TrnImportCSVReset().
 //  - Progress and errors are written to the syslog / Kernel via ErrLog().
@@ -37,6 +39,7 @@
 MODULE INT  ciNewestFirst = 1;
 MODULE INT  ciBlockSize = 1000;
 MODULE INT  ciMaxLoggedErrors = 10;
+MODULE STRING csEventFolder = "Event";    // subfolder with event trend CSVs (trend_export.py)
 
 // ---- Settings: edit and recompile ----
 // Skip values that are NaN or infinite (1 = yes, 0 = no).
@@ -71,6 +74,8 @@ MODULE INT  mbHasMax = 0;
 
 MODULE INT  miAbort = 0;
 MODULE INT  miSkippedFiles = 0;
+MODULE INT  miBatchFiles = 0;
+MODULE INT  miBatchFailed = 0;
 MODULE INT  mbBusy = 0;           // one import at a time: all state is module-level
 MODULE INT  miTime = 0;
 MODULE INT  miMS = 0;
@@ -624,12 +629,32 @@ INT FUNCTION TrnImportCSV(STRING sFile, INT iReserved = -1, INT bEventTrend = 0)
 END
 
 
-// Imports all *.csv in a folder (not subfolders).
-INT FUNCTION BatchTrnImportCSVFolder(STRING sFolder, INT bEventTrend = 0)
-    STRING sDir;
+// Imports all *.csv in sDir (ending with \) as one trend type. Counts in miBatchFiles/miBatchFailed.
+PRIVATE
+FUNCTION _TrnImportFolder(STRING sDir, INT bEventTrend)
     STRING sFile;
-    INT    iFiles = 0;
-    INT    iFailedFiles = 0;
+
+    sFile = FileFind(sDir + "*.csv", 0);
+    WHILE sFile <> "" AND miAbort = 0 DO
+        IF StrSearch(0, sFile, "\") < 0 THEN
+            sFile = sDir + sFile;
+        END
+        miBatchFiles = miBatchFiles + 1;
+        IF _TrnImportFile(sFile, "", bEventTrend) <> 0 THEN
+            miBatchFailed = miBatchFailed + 1;
+        END
+        sFile = FileFind("", 0);
+    END
+END
+
+
+// Imports all *.csv in a folder.
+// bEventTrend = -1: the folder as periodic trends and its subfolder Event as event trends
+//                   (the layout trend_export.py writes).
+// bEventTrend = 0 / 1: only the folder itself, all files as periodic / event trends.
+// Returns the number of files with errors.
+INT FUNCTION BatchTrnImportCSVFolder(STRING sFolder, INT bEventTrend = -1)
+    STRING sDir;
 
     IF mbBusy THEN
         ErrLog("TrnImportCSV: another import is running, " + sFolder + " not imported");
@@ -638,30 +663,29 @@ INT FUNCTION BatchTrnImportCSVFolder(STRING sFolder, INT bEventTrend = 0)
     mbBusy = 1;
     miAbort = 0;
     miSkippedFiles = 0;
+    miBatchFiles = 0;
+    miBatchFailed = 0;
     sDir = sFolder;
     IF StrRight(sDir, 1) <> "\" THEN
         sDir = sDir + "\";
     END
 
-    sFile = FileFind(sDir + "*.csv", 0);
-    WHILE sFile <> "" AND miAbort = 0 DO
-        IF StrSearch(0, sFile, "\") < 0 THEN
-            sFile = sDir + sFile;
+    IF bEventTrend < 0 THEN
+        _TrnImportFolder(sDir, 0);
+        IF miAbort = 0 THEN
+            _TrnImportFolder(sDir + csEventFolder + "\", 1);
         END
-        iFiles = iFiles + 1;
-        IF _TrnImportFile(sFile, "", bEventTrend) <> 0 THEN
-            iFailedFiles = iFailedFiles + 1;
-        END
-        sFile = FileFind("", 0);
+    ELSE
+        _TrnImportFolder(sDir, bEventTrend);
     END
 
     IF miAbort THEN
         ErrLog("TrnImportCSV: cancelled");
     END
-    ErrLog("TrnImportCSV: batch done, files=" + IntToStr(iFiles) + " already imported=" + IntToStr(miSkippedFiles)
-           + " with errors=" + IntToStr(iFailedFiles));
+    ErrLog("TrnImportCSV: batch done, files=" + IntToStr(miBatchFiles) + " already imported=" + IntToStr(miSkippedFiles)
+           + " with errors=" + IntToStr(miBatchFailed));
     mbBusy = 0;
-    RETURN iFailedFiles;
+    RETURN miBatchFailed;
 END
 
 

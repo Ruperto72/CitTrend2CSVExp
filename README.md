@@ -4,10 +4,21 @@ Exports Citect / Plant SCADA trend history (`.HST` master files and their number
 data files `.001`, `.002`, ...) to CSV, and imports those CSV files into trends on a
 new Plant SCADA server.
 
-The export is a Python port of *Citect Trend Export Batch v1.1.2*
-(`CitectBatchTrnExportCSV.exe`, VB6), with an ini file, trend filters and
-plausibility checks added. It runs on an embedded Python in the folder `python\`:
-nothing has to be installed on the server.
+The export runs on an embedded Python in the folder `python\`: nothing has to be
+installed on the server. Settings are in an ini file; trends can be selected with
+filters, and plausibility checks skip garbage and zeros in the trend files.
+
+## Migration in short
+
+1. **Old server:** set `hst_folder`, `csv_folder` and `date_format` (the new
+   server's date format) in `trend_export.ini` and run `trend_export.bat`.
+2. Copy the export folder (`csv_folder`, including its subfolder `Event`) to the
+   new server, e.g. to `D:\Trendexport`.
+3. **New server:** add `TrnImportCSV.ci` to the project, compile, create the trend
+   tags and verify the table order with a test trend (see below).
+4. Import everything with one call, in a task:
+   `TaskNew("BatchTrnImportCSVFolder", "^"D:\Trendexport^"", 0);`
+   If the import is aborted, run the same call again: imported files are skipped.
 
 ## Setup
 
@@ -26,7 +37,8 @@ next to `trend_export.bat`. Only the standard library is used.
 | `python\` | Embedded Python 3.15.3 (x64) |
 | `TrnImportCSV.ci` | Cicode for importing the CSV files into Plant SCADA trends |
 
-Copy the whole folder to the server. Everything is resolved relative to the folder.
+Copy the whole folder to the old server for the export. Everything is resolved
+relative to the folder.
 
 ## Export
 
@@ -34,7 +46,9 @@ Copy the whole folder to the server. Everything is resolved relative to the fold
    subfolders are searched too) and `csv_folder`.
 2. Run `trend_export.bat`.
 
-One CSV file is written per trend:
+One CSV file is written per trend: periodic trends in `csv_folder`, event
+trends in its subfolder `Event`. Existing CSV files are overwritten by default
+(`existing_files`).
 
 ```
 DATE,TIME,<trend tag>
@@ -49,11 +63,11 @@ DATE,TIME,<trend tag>
 |---|---|---|
 | `hst_folder` | path(s) | Folder(s) with HST files, searched recursively. Several: one per line, indented |
 | `include`, `exclude` | patterns | Trend selection, `*` and `?`, matches trend name or path below `hst_folder` |
-| `csv_folder` | path | Output folder, created if missing |
+| `csv_folder` | path | Output folder, created if missing. Event trends go to its subfolder `Event` |
 | `timezone` | `local` / `utc` | Timestamps in the CSV. The import requires `local` |
 | `include_na_gated` | `yes` / `no` | Include `<NA>` and `<GATED>` samples |
 | `date_format` | strftime | Date format, must match the importing server |
-| `existing_files` | `ask` / `overwrite` / `skip` | Existing CSV files. `ask` needs a terminal |
+| `existing_files` | `ask` / `overwrite` / `skip` | Existing CSV files (default `overwrite`). `ask` needs a terminal |
 | `cicode_file` | path | Generate a Cicode file with `TrnImportCSV()` calls for the exported trends |
 
 `[Checks]`: plausibility checks against garbage and zeros in the trend files
@@ -80,7 +94,7 @@ trend_export.bat                                  all settings from trend_export
 trend_export.bat D:\Data -o D:\Out -y             other input/output folder, overwrite
 trend_export.bat -i Tank_* -x *_test              filter
 trend_export.bat C:\Citect\Data\cpu.hst           a single trend
-trend_export.bat --no-checks                      no plausibility checks (like the original)
+trend_export.bat --no-checks                      no plausibility checks
 trend_export.bat --help                           all options
 ```
 
@@ -88,39 +102,38 @@ Exit code: `0` everything exported without warnings, `1` errors or warnings,
 `130` cancelled. A CSV file is only replaced when its trend was exported
 completely; a cancelled export leaves no partial files.
 
-### Differences from the original VB6 tool
-
-- Command line / ini file instead of a GUI; trends are selected with filters.
-- Local time is converted per timestamp (DST aware); the original used the
-  current UTC offset for all samples.
-- Decimal point is always `.` and the date format is fixed (configurable), not
-  taken from Windows regional settings.
-- Plausibility checks (can be turned off with `--no-checks`).
+Timestamps are converted to local time per sample (DST aware). The decimal point
+is always `.` and the date format is `date_format`, independent of the Windows
+regional settings.
 
 ## Import (Plant SCADA)
 
 1. Adjust the settings at the top of `TrnImportCSV.ci`, add it to the project and compile.
 2. Create the trend tags in the new project (same names as in the CSV headers).
 3. **Verify the table order first** with a test trend, see below.
-4. Run the import in a task, as a user with the trends' privilege:
+4. Run the import in a task, as a user with the trends' privilege. One call
+   imports the export folder as periodic trends and its subfolder `Event` as
+   event trends:
 
 ```cicode
-TaskNew("BatchTrnImportCSVFolder", "^"D:\Trendexport^",0", 0);   // periodic trends
-TaskNew("BatchTrnImportCSVFolder", "^"D:\Trendexport\Event^",1", 0);   // event trends
+TaskNew("BatchTrnImportCSVFolder", "^"D:\Trendexport^"", 0);
 ```
 
-Or run the Cicode file generated by the export (`cicode_file`), which knows the
-trend type of every file.
+Alternative: the Cicode file generated by the export (`cicode_file`) calls
+`TrnImportCSV()` for every file with its trend type. It contains absolute paths
+from the export machine, so it only works if the folder has the same path on the
+new server.
 
 A file imported completely without failed samples gets a marker file
 `<file>.csv.done` (tag and counters) and is skipped by later runs, so an aborted
 import can simply be started again. Aborted or failed files get no marker and are
-imported again from the start. Delete the `.done` files to import again. Progress, errors and skipped samples per reason are
-written to the syslog (`ErrLog`).
+imported again from the start. Delete the `.done` files to import again.
+
+Progress, errors and skipped samples per reason are written to the syslog (`ErrLog`).
 
 | Function | Purpose |
 |---|---|
-| `BatchTrnImportCSVFolder(sFolder, bEventTrend)` | Import all `*.csv` in a folder |
+| `BatchTrnImportCSVFolder(sFolder, bEventTrend)` | Import all `*.csv`: `-1` (default) folder as periodic + `Event` subfolder as event trends; `0` / `1` only the folder, as periodic / event |
 | `TrnImportCSVTag(sFile, sTag, bEventTrend)` | Import one file, optionally into another tag |
 | `TrnImportCSV(sFile, -1, bEventTrend)` | Used by the generated Cicode file |
 | `TrnImportCSVTest(sTag, iPeriodSec, sStart, bEventTrend)` | Writes 1, 2, 3 to a test trend |
