@@ -16,9 +16,11 @@ The export is a port of the VB6 tool in the parent folder (`../*.cls`, `../*.bas
 - `TrnImportCSV.ci` must stay **ASCII-only** (Cicode files are ANSI).
 - The CSV format (`DATE,TIME,<tag>` then `date,HH:MM:SS.mmm,value`, CRLF, cp1252)
   is the contract between export and import: change both sides together.
-- Settings: `trend_export.ini` (`[Export]`, `[Checks]`) and `TrnImportCSV.ini`
-  (read by Cicode at run time). Command line options override the ini file.
-  New settings go into the ini file, the README table and `--help`.
+- Export settings: `trend_export.ini` (`[Export]`, `[Checks]`). Command line
+  options override the ini file. New settings go into the ini file, the README
+  table and `--help`.
+- Import settings: MODULE variables in the "Settings" section of
+  `TrnImportCSV.ci` (no ini file). New settings go there and into the README table.
 
 ## File format notes (from the VB6 source)
 

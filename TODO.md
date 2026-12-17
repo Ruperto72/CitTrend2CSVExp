@@ -3,14 +3,15 @@
 ## Design decisions needed
 
 - [ ] **DST.** The CSV uses local time. When DST ends the same local hour occurs
-  twice; the import's `check_time_order` drops the second one (one hour lost per
+  twice; the import's `ciCheckTimeOrder` drops the second one (one hour lost per
   year). The import also builds times as `StrToDate(date) + StrToTime(time)`; if
   `StrToTime` returns seconds since midnight, samples after the switch are shifted
   by one hour on both DST days. Options: export in UTC and convert in the import
   (needs a reliable Cicode UTC conversion), or add a UTC-seconds column to the CSV.
 - [ ] **Re-importing event trends duplicates events** (`TrnEventSetTableMS` with
-  `EventNo = 0` appends). Proposal: skip events that are not newer than the newest
-  event already in the trend.
+  `EventNo = 0` appends). Completely imported files are skipped via the `.done`
+  marker, but an aborted file is imported again from the start. Proposal: skip
+  events that are not newer than the newest event already in the trend.
 
 ## Verify on a Plant SCADA server
 
@@ -26,6 +27,8 @@
   configured sample period.
 - [ ] `StrToTime` semantics (time of day vs. full time) and whether `StrToReal`
   always uses `.` as decimal separator.
+- [ ] Whether `TrnSetTable` overwrites existing samples, so that re-importing an
+  aborted periodic file (no `.done` marker) gives no duplicates.
 - [ ] Compile `TrnImportCSV.ci` (never compiled yet).
 
 ## Verify against real Citect data
