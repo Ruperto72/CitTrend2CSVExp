@@ -16,7 +16,8 @@
 //    (the layout trend_export.py writes).
 //    Abort: TrnImportCSVAbort(). Only one import can run at a time; if an import task was
 //    killed, clear the lock with TrnImportCSVReset().
-//  - Progress and errors are written to the syslog / Kernel via ErrLog().
+//  - Progress and errors are written to the syslog via ErrLog() and to the Kernel via
+//    TraceMsg(). How much is set by ciTraceLevel / ciTraceEveryLines.
 //
 // Settings (plausibility checks etc.) are the MODULE variables under "Settings" below:
 // edit them and recompile. Skipped samples are reported per reason.
@@ -40,6 +41,7 @@ MODULE INT  ciNewestFirst = 1;
 MODULE INT  ciBlockSize = 1000;
 MODULE INT  ciMaxLoggedErrors = 10;
 MODULE STRING csEventFolder = "Event";    // subfolder with event trend CSVs (trend_export.py)
+MODULE STRING csFileList = "TrnImportCSV.lst";  // temporary list of the CSVs found in a folder
 
 // ---- Settings: edit and recompile ----
 // Skip values that are NaN or infinite (1 = yes, 0 = no).
@@ -63,6 +65,12 @@ MODULE INT    ciAbortAfterFailedBlocks = 3;
 // Skip CSV files that have a <file>.done marker, and write the marker after a complete
 // import without failed samples (1 = yes, 0 = no).
 MODULE INT    ciSkipImported = 1;
+// Trace output (Kernel via TraceMsg and syslog via ErrLog):
+// 0 = summaries and errors only, 1 = + start, folders, progress and the first block of each file,
+// 2 = + every block write and the first ciMaxLoggedErrors skipped lines per file.
+MODULE INT    ciTraceLevel = 1;
+// With ciTraceLevel >= 1: log progress every this many lines of a file.
+MODULE INT    ciTraceEveryLines = 10000;
 
 // Effective limits, set by _TrnLoadSettings for each file
 MODULE INT  miEarliest = 0;
@@ -110,6 +118,9 @@ MODULE INT  miSkipNanInf = 0;
 MODULE INT  miSkipValueRange = 0;
 MODULE INT  miSkipTimeRange = 0;
 MODULE INT  miSkipOrder = 0;
+MODULE INT  miLines = 0;
+MODULE INT  miBlocks = 0;
+MODULE INT  miTracedSkips = 0;
 
 // _TrnCsvParse results (the CASE values in TrnImportCSVTag must match)
 MODULE INT  ciParseOk = 1;
@@ -118,6 +129,51 @@ MODULE INT  ciParseNaGated = -1;
 MODULE INT  ciParseFormat = -2;
 MODULE INT  ciParseBadTime = -3;
 MODULE INT  ciParseNanInf = -4;
+
+
+// Writes sMsg to the Kernel (TraceMsg) and the syslog (ErrLog).
+PRIVATE
+FUNCTION _TrnLog(STRING sMsg)
+    TraceMsg(sMsg);
+    ErrLog(sMsg);
+END
+
+
+// Logs sMsg via _TrnLog if ciTraceLevel >= iLevel.
+PRIVATE
+FUNCTION _TrnTrace(INT iLevel, STRING sMsg)
+    IF ciTraceLevel >= iLevel THEN
+        _TrnLog("TrnImportCSV: " + sMsg);
+    END
+END
+
+
+// Level 2: logs a skipped line with its reason (at most ciMaxLoggedErrors per file).
+PRIVATE
+FUNCTION _TrnTraceSkip(STRING sReason, STRING sLine)
+    IF ciTraceLevel >= 2 AND miTracedSkips < ciMaxLoggedErrors THEN
+        miTracedSkips = miTracedSkips + 1;
+        _TrnTrace(2, "line " + IntToStr(miLines) + " skipped (" + sReason + "): " + sLine);
+    END
+END
+
+
+// FileOpen with error trapping: without ErrSet(1) a file that cannot be opened (e.g. a
+// missing .done marker) halts the task instead of returning -1.
+PRIVATE
+INT FUNCTION _TrnFileOpen(STRING sPath, STRING sMode)
+    INT hFile;
+    INT iErr;
+
+    ErrSet(1);
+    hFile = FileOpen(sPath, sMode);
+    iErr = IsError();
+    ErrSet(0);
+    IF iErr <> 0 THEN
+        RETURN -1;
+    END
+    RETURN hFile;
+END
 
 
 PRIVATE
@@ -164,7 +220,7 @@ FUNCTION _TrnLoadSettings()
     IF StrTrim(csEarliest) <> "" THEN
         miEarliest = _TrnParseTime(csEarliest);
         IF miEarliest < 0 THEN
-            ErrLog("TrnImportCSV: invalid csEarliest '" + csEarliest + "' (ignored, check the server's date format)");
+            _TrnLog("TrnImportCSV: invalid csEarliest '" + csEarliest + "' (ignored, check the server's date format)");
         ELSE
             mbHasEarliest = 1;
         END
@@ -174,7 +230,7 @@ FUNCTION _TrnLoadSettings()
     IF StrTrim(csLatest) <> "" THEN
         miLatest = _TrnParseTime(csLatest);
         IF miLatest < 0 THEN
-            ErrLog("TrnImportCSV: invalid csLatest '" + csLatest + "' (now + 1 day used)");
+            _TrnLog("TrnImportCSV: invalid csLatest '" + csLatest + "' (now + 1 day used)");
         ELSE
             mbHasLatest = 1;
         END
@@ -187,7 +243,7 @@ FUNCTION _TrnLoadSettings()
     mbHasMin = ciUseMinValue;
     mbHasMax = ciUseMaxValue;
     IF mbHasMin AND mbHasMax AND crMinValue > crMaxValue THEN
-        ErrLog("TrnImportCSV: crMinValue is greater than crMaxValue, value limits ignored");
+        _TrnLog("TrnImportCSV: crMinValue is greater than crMaxValue, value limits ignored");
         mbHasMin = 0;
         mbHasMax = 0;
     END
@@ -268,22 +324,26 @@ END
 
 // Applies the plausibility checks to the parsed sample. Returns 1 if it should be written.
 PRIVATE
-INT FUNCTION _TrnCheckSample()
+INT FUNCTION _TrnCheckSample(STRING sLine)
     IF mbHasMin AND mrValue < crMinValue THEN
         miSkipValueRange = miSkipValueRange + 1;
+        _TrnTraceSkip("below crMinValue", sLine);
         RETURN 0;
     END
     IF mbHasMax AND mrValue > crMaxValue THEN
         miSkipValueRange = miSkipValueRange + 1;
+        _TrnTraceSkip("above crMaxValue", sLine);
         RETURN 0;
     END
     IF (mbHasEarliest AND miTime < miEarliest) OR (mbHasLatest AND miTime > miLatest) THEN
         miSkipTimeRange = miSkipTimeRange + 1;
+        _TrnTraceSkip("outside csEarliest/csLatest", sLine);
         RETURN 0;
     END
     IF ciCheckTimeOrder AND mbHasLast THEN
         IF miTime < miLastTime OR (miTime = miLastTime AND miMS <= miLastMS) THEN
             miSkipOrder = miSkipOrder + 1;
+            _TrnTraceSkip("not later than previous sample", sLine);
             RETURN 0;
         END
     END
@@ -335,17 +395,27 @@ FUNCTION _TrnFlush(STRING sTag, INT bEventTrend)
     iErr = IsError();
     ErrSet(0);
 
+    miBlocks = miBlocks + 1;
     IF iErr <> 0 THEN
         miFailed = miFailed + n;
         miFailedBlocks = miFailedBlocks + 1;
         miConsecFailed = miConsecFailed + 1;
         IF miFailedBlocks <= ciMaxLoggedErrors THEN
-            ErrLog("TrnImportCSV: " + sTag + " error " + IntToStr(iErr) + " writing block of " + IntToStr(n)
+            _TrnLog("TrnImportCSV: " + sTag + " error " + IntToStr(iErr) + " writing block of " + IntToStr(n)
                    + " samples starting at line: " + msBlockFirstLine);
         END
     ELSE
         miOk = miOk + n;
         miConsecFailed = 0;
+    END
+
+    IF miBlocks = 1 THEN
+        _TrnTrace(1, sTag + " first block: n=" + IntToStr(n) + " period=" + RealToStr(rPeriod, 0, 3)
+                  + " event=" + IntToStr(bEventTrend) + " ret=" + IntToStr(iRet) + " err=" + IntToStr(iErr)
+                  + " first line: " + msBlockFirstLine);
+    ELSE
+        _TrnTrace(2, sTag + " block " + IntToStr(miBlocks) + ": n=" + IntToStr(n) + " period=" + RealToStr(rPeriod, 0, 3)
+                  + " ret=" + IntToStr(iRet) + " err=" + IntToStr(iErr) + " first line: " + msBlockFirstLine);
     END
 
     miBufCount = 0;
@@ -405,6 +475,9 @@ FUNCTION _TrnResetCounters()
     miSkipValueRange = 0;
     miSkipTimeRange = 0;
     miSkipOrder = 0;
+    miLines = 0;
+    miBlocks = 0;
+    miTracedSkips = 0;
     miBufCount = 0;
     miBufSpacingMs = 0;
     mbHasLast = 0;
@@ -448,7 +521,7 @@ PRIVATE
 INT FUNCTION _TrnIsImported(STRING sFile)
     INT hFile;
 
-    hFile = FileOpen(sFile + ".done", "r");
+    hFile = _TrnFileOpen(sFile + ".done", "r");
     IF hFile = -1 THEN
         RETURN 0;
     END
@@ -462,9 +535,9 @@ PRIVATE
 FUNCTION _TrnMarkImported(STRING sFile, STRING sTag)
     INT hFile;
 
-    hFile = FileOpen(sFile + ".done", "w");
+    hFile = _TrnFileOpen(sFile + ".done", "w");
     IF hFile = -1 THEN
-        ErrLog("TrnImportCSV: cannot write " + sFile + ".done, the file will be imported again next time");
+        _TrnLog("TrnImportCSV: cannot write " + sFile + ".done, the file will be imported again next time");
         RETURN;
     END
     FileWriteLn(hFile, sTag + " written=" + IntToStr(miOk) + " skipped:" + _TrnSkipReport());
@@ -482,22 +555,24 @@ INT FUNCTION _TrnImportFile(STRING sFile, STRING sTag, INT bEventTrend)
     STRING sLine;
 
     IF ciSkipImported AND _TrnIsImported(sFile) THEN
-        ErrLog("TrnImportCSV: " + sFile + " already imported (" + sFile + ".done), skipped");
+        _TrnLog("TrnImportCSV: " + sFile + " already imported (" + sFile + ".done), skipped");
         miSkippedFiles = miSkippedFiles + 1;
         RETURN 0;
     END
 
     _TrnLoadSettings();
 
-    hFile = FileOpen(sFile, "r");
+    _TrnTrace(1, "opening " + sFile);
+    hFile = _TrnFileOpen(sFile, "r");
     IF hFile = -1 THEN
-        ErrLog("TrnImportCSV: cannot open " + sFile);
+        _TrnLog("TrnImportCSV: cannot open " + sFile);
         RETURN -1;
     END
 
     sLine = _TrnCsvChomp(FileReadLn(hFile));
+    _TrnTrace(1, "header: " + sLine);
     IF StrLeft(sLine, 10) <> "DATE,TIME," THEN
-        ErrLog("TrnImportCSV: header line DATE,TIME,<tag> missing in " + sFile);
+        _TrnLog("TrnImportCSV: header line DATE,TIME,<tag> missing in " + sFile);
         FileClose(hFile);
         RETURN -1;
     END
@@ -505,39 +580,51 @@ INT FUNCTION _TrnImportFile(STRING sFile, STRING sTag, INT bEventTrend)
         sTag = StrTrim(StrMid(sLine, 10, StrLength(sLine) - 10));
     END
     IF sTag = "" OR StrSearch(0, sTag, "<") >= 0 OR StrSearch(0, sTag, ",") >= 0 OR StrSearch(0, sTag, " ") >= 0 THEN
-        ErrLog("TrnImportCSV: invalid tag name '" + sTag + "' in " + sFile + ", file not imported");
+        _TrnLog("TrnImportCSV: invalid tag name '" + sTag + "' in " + sFile + ", file not imported");
         FileClose(hFile);
         RETURN -1;
     END
 
-    ErrLog("TrnImportCSV: " + sFile + " -> " + sTag);
+    _TrnLog("TrnImportCSV: " + sFile + " -> " + sTag);
+    _TrnTrace(1, sTag + " settings: csEarliest='" + csEarliest + "' (active=" + IntToStr(mbHasEarliest)
+              + ") csLatest='" + csLatest + "' (empty = now + 1 day) event=" + IntToStr(bEventTrend)
+              + " ciNewestFirst=" + IntToStr(ciNewestFirst) + " ciBlockSize=" + IntToStr(ciBlockSize));
     _TrnResetCounters();
 
     WHILE NOT FileEOF(hFile) AND miAbort = 0 AND bAborted = 0 DO
         sLine = _TrnCsvChomp(FileReadLn(hFile));
+        miLines = miLines + 1;
         iParse = _TrnCsvParse(sLine);
 
         SELECT CASE iParse
         CASE 1      // ciParseOk
-            IF _TrnCheckSample() THEN
+            IF _TrnCheckSample(sLine) THEN
                 _TrnAppend(sTag, bEventTrend, sLine);
             END
         CASE -1     // ciParseNaGated
             miSkipNaGated = miSkipNaGated + 1;
         CASE -2     // ciParseFormat
             miSkipFormat = miSkipFormat + 1;
+            _TrnTraceSkip("malformed", sLine);
         CASE -3     // ciParseBadTime
             miSkipBadTime = miSkipBadTime + 1;
+            _TrnTraceSkip("invalid time, check the server's date format", sLine);
         CASE -4     // ciParseNanInf
             IF ciSkipNanInf THEN
                 miSkipNanInf = miSkipNanInf + 1;
             ELSE
                 miSkipFormat = miSkipFormat + 1;
+                _TrnTraceSkip("NaN/INF", sLine);
             END
         END SELECT
 
+        IF ciTraceEveryLines > 0 AND (miLines MOD ciTraceEveryLines) = 0 THEN
+            _TrnTrace(1, sTag + " " + IntToStr(miLines) + " lines, written=" + IntToStr(miOk)
+                      + " failed=" + IntToStr(miFailed) + " buffered=" + IntToStr(miBufCount));
+        END
+
         IF ciAbortAfterFailedBlocks > 0 AND miConsecFailed >= ciAbortAfterFailedBlocks THEN
-            ErrLog("TrnImportCSV: " + sTag + " " + IntToStr(miConsecFailed)
+            _TrnLog("TrnImportCSV: " + sTag + " " + IntToStr(miConsecFailed)
                    + " consecutive blocks failed, file aborted (does the trend exist and does the user have the privilege?)");
             bAborted = 1;
         END
@@ -550,8 +637,8 @@ INT FUNCTION _TrnImportFile(STRING sFile, STRING sTag, INT bEventTrend)
 
     FileClose(hFile);
 
-    ErrLog("TrnImportCSV: " + sTag + " done, written=" + IntToStr(miOk) + " failed=" + IntToStr(miFailed)
-           + " skipped:" + _TrnSkipReport());
+    _TrnLog("TrnImportCSV: " + sTag + " done, lines=" + IntToStr(miLines) + " blocks=" + IntToStr(miBlocks)
+           + " written=" + IntToStr(miOk) + " failed=" + IntToStr(miFailed) + " skipped:" + _TrnSkipReport());
     IF bAborted OR miAbort THEN
         RETURN -1;
     END
@@ -570,11 +657,12 @@ INT FUNCTION TrnImportCSVTag(STRING sFile, STRING sTag = "", INT bEventTrend = 0
     INT iRet;
 
     IF mbBusy THEN
-        ErrLog("TrnImportCSV: another import is running, " + sFile + " not imported");
+        _TrnLog("TrnImportCSV: another import is running, " + sFile + " not imported");
         RETURN -1;
     END
     mbBusy = 1;
     miAbort = 0;
+    _TrnTrace(1, "start " + sFile + " tag='" + sTag + "' event=" + IntToStr(bEventTrend));
     iRet = _TrnImportFile(sFile, sTag, bEventTrend);
     mbBusy = 0;
     RETURN iRet;
@@ -590,7 +678,7 @@ FUNCTION TrnImportCSVTest(STRING sTag, INT iPeriodSec = 10, STRING sStart = "", 
     INT iStart;
 
     IF mbBusy THEN
-        ErrLog("TrnImportCSVTest: an import is running, test not started");
+        _TrnLog("TrnImportCSVTest: an import is running, test not started");
         RETURN;
     END
 
@@ -600,7 +688,7 @@ FUNCTION TrnImportCSVTest(STRING sTag, INT iPeriodSec = 10, STRING sStart = "", 
     ELSE
         iStart = _TrnParseTime(sStart);
         IF iStart < 0 THEN
-            ErrLog("TrnImportCSVTest: invalid start time '" + sStart + "'");
+            _TrnLog("TrnImportCSVTest: invalid start time '" + sStart + "'");
             RETURN;
         END
     END
@@ -617,7 +705,7 @@ FUNCTION TrnImportCSVTest(STRING sTag, INT iPeriodSec = 10, STRING sStart = "", 
     _TrnFlush(sTag, bEventTrend);
     mbBusy = 0;
 
-    ErrLog("TrnImportCSVTest: " + sTag + " written=" + IntToStr(miOk) + " failed=" + IntToStr(miFailed)
+    _TrnLog("TrnImportCSVTest: " + sTag + " written=" + IntToStr(miOk) + " failed=" + IntToStr(miFailed)
            + ", ciNewestFirst=" + IntToStr(ciNewestFirst) + ", event=" + IntToStr(bEventTrend)
            + ", start=" + sStart + ". Expected: 1 at start, then 2 and 3 every " + IntToStr(iPeriodSec) + " s");
 END
@@ -630,21 +718,58 @@ END
 
 
 // Imports all *.csv in sDir (ending with \) as one trend type. Counts in miBatchFiles/miBatchFailed.
+// FileFind keeps one search state that other code (or another FileFind) can reset, so the
+// search runs to completion first and writes the file names to a list file; the imports,
+// which take long and write .done markers into sDir, run afterwards from that list.
 PRIVATE
 FUNCTION _TrnImportFolder(STRING sDir, INT bEventTrend)
+    STRING sList;
     STRING sFile;
+    INT    hList;
+    INT    iFound = 0;
+    INT    iDone = 0;
 
+    sList = sDir + csFileList;
+    hList = _TrnFileOpen(sList, "w");
+    IF hList = -1 THEN
+        _TrnLog("TrnImportCSV: cannot write the file list " + sList + ", folder not imported");
+        miBatchFailed = miBatchFailed + 1;
+        RETURN;
+    END
+
+    _TrnTrace(1, "searching " + sDir + "*.csv (event=" + IntToStr(bEventTrend) + ")");
     sFile = FileFind(sDir + "*.csv", 0);
-    WHILE sFile <> "" AND miAbort = 0 DO
+    WHILE sFile <> "" DO
         IF StrSearch(0, sFile, "\") < 0 THEN
             sFile = sDir + sFile;
         END
-        miBatchFiles = miBatchFiles + 1;
-        IF _TrnImportFile(sFile, "", bEventTrend) <> 0 THEN
-            miBatchFailed = miBatchFailed + 1;
-        END
+        FileWriteLn(hList, sFile);
+        iFound = iFound + 1;
         sFile = FileFind("", 0);
     END
+    FileClose(hList);
+    _TrnTrace(1, sDir + ": " + IntToStr(iFound) + " *.csv found");
+
+    hList = _TrnFileOpen(sList, "r");
+    IF hList = -1 THEN
+        _TrnLog("TrnImportCSV: cannot read the file list " + sList + ", folder not imported");
+        miBatchFailed = miBatchFailed + 1;
+        RETURN;
+    END
+    WHILE NOT FileEOF(hList) AND miAbort = 0 DO
+        sFile = _TrnCsvChomp(FileReadLn(hList));
+        IF sFile <> "" THEN
+            iDone = iDone + 1;
+            _TrnTrace(1, "file " + IntToStr(iDone) + "/" + IntToStr(iFound) + ": " + sFile);
+            miBatchFiles = miBatchFiles + 1;
+            IF _TrnImportFile(sFile, "", bEventTrend) <> 0 THEN
+                miBatchFailed = miBatchFailed + 1;
+            END
+        END
+    END
+    FileClose(hList);
+    FileDelete(sList);
+    _TrnTrace(1, sDir + ": " + IntToStr(iDone) + " file(s) processed");
 END
 
 
@@ -657,7 +782,7 @@ INT FUNCTION BatchTrnImportCSVFolder(STRING sFolder, INT bEventTrend = -1)
     STRING sDir;
 
     IF mbBusy THEN
-        ErrLog("TrnImportCSV: another import is running, " + sFolder + " not imported");
+        _TrnLog("TrnImportCSV: another import is running, " + sFolder + " not imported");
         RETURN -1;
     END
     mbBusy = 1;
@@ -669,6 +794,8 @@ INT FUNCTION BatchTrnImportCSVFolder(STRING sFolder, INT bEventTrend = -1)
     IF StrRight(sDir, 1) <> "\" THEN
         sDir = sDir + "\";
     END
+    _TrnTrace(1, "batch start, folder=" + sDir + " bEventTrend=" + IntToStr(bEventTrend)
+              + " ciTraceLevel=" + IntToStr(ciTraceLevel) + " ciSkipImported=" + IntToStr(ciSkipImported));
 
     IF bEventTrend < 0 THEN
         _TrnImportFolder(sDir, 0);
@@ -680,9 +807,9 @@ INT FUNCTION BatchTrnImportCSVFolder(STRING sFolder, INT bEventTrend = -1)
     END
 
     IF miAbort THEN
-        ErrLog("TrnImportCSV: cancelled");
+        _TrnLog("TrnImportCSV: cancelled");
     END
-    ErrLog("TrnImportCSV: batch done, files=" + IntToStr(miBatchFiles) + " already imported=" + IntToStr(miSkippedFiles)
+    _TrnLog("TrnImportCSV: batch done, files=" + IntToStr(miBatchFiles) + " already imported=" + IntToStr(miSkippedFiles)
            + " with errors=" + IntToStr(miBatchFailed));
     mbBusy = 0;
     RETURN miBatchFailed;
@@ -702,5 +829,5 @@ FUNCTION TrnImportCSVReset()
     mbBusy = 0;
     miAbort = 0;
     miBufCount = 0;
-    ErrLog("TrnImportCSV: reset");
+    _TrnLog("TrnImportCSV: reset");
 END

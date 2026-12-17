@@ -129,7 +129,8 @@ A file imported completely without failed samples gets a marker file
 import can simply be started again. Aborted or failed files get no marker and are
 imported again from the start. Delete the `.done` files to import again.
 
-Progress, errors and skipped samples per reason are written to the syslog (`ErrLog`).
+Progress, errors and skipped samples per reason are written to the syslog (`ErrLog`)
+and the Kernel (`TraceMsg`); the amount is set by `ciTraceLevel`.
 
 | Function | Purpose |
 |---|---|
@@ -155,6 +156,8 @@ MODULE variables in the "Settings" section at the top of `TrnImportCSV.ci`
 | `ciCheckTimeOrder` | `1` | Skip samples not later than the previous one |
 | `ciAbortAfterFailedBlocks` | `3` | Abort a file after this many consecutive failed blocks; `0` = never |
 | `ciSkipImported` | `1` | Skip files with a `.done` marker, write the marker after a complete import |
+| `ciTraceLevel` | `1` | `0` = summaries and errors, `1` = + start, folders, progress, first block per file, `2` = + every block and the first skipped lines per file |
+| `ciTraceEveryLines` | `10000` | With `ciTraceLevel >= 1`: progress every this many lines; `0` = off |
 
 ### Verifying the table order
 
