@@ -1,0 +1,156 @@
+# Citect Trend Export / Import
+
+Exports Citect / Plant SCADA trend history (`.HST` master files and their numbered
+data files `.001`, `.002`, ...) to CSV, and imports those CSV files into trends on a
+new Plant SCADA server.
+
+The export is a Python port of *Citect Trend Export Batch v1.1.2*
+(`CitectBatchTrnExportCSV.exe`, VB6), with an ini file, trend filters and
+plausibility checks added. It runs on an embedded Python in the folder `python\`:
+nothing has to be installed on the server.
+
+## Setup
+
+The embedded Python is not part of the repository. Download the
+*Windows embeddable package (64-bit)* of Python 3.15 from
+<https://www.python.org/downloads/windows/> and unzip it into a folder `python\`
+next to `trend_export.bat`. Only the standard library is used.
+
+## Contents
+
+| File | Purpose |
+|---|---|
+| `trend_export.bat` | Starts the export with the embedded Python |
+| `trend_export.py` | The export script |
+| `trend_export.ini` | Export settings |
+| `python\` | Embedded Python 3.15.3 (x64) |
+| `TrnImportCSV.ci` | Cicode for importing the CSV files into Plant SCADA trends |
+| `TrnImportCSV.ini` | Import settings (template, copy it to the CSV folder) |
+
+Copy the whole folder to the server. Everything is resolved relative to the folder.
+
+## Export
+
+1. Edit `trend_export.ini`: set at least `hst_folder` (folder with the `.HST` files,
+   subfolders are searched too) and `csv_folder`.
+2. Run `trend_export.bat`.
+
+One CSV file is written per trend:
+
+```
+DATE,TIME,<trend tag>
+2023-11-14,23:13:20.000,1.5
+```
+
+### Settings (`trend_export.ini`)
+
+`[Export]`
+
+| Key | Values | Meaning |
+|---|---|---|
+| `hst_folder` | path(s) | Folder(s) with HST files, searched recursively. Several: one per line, indented |
+| `include`, `exclude` | patterns | Trend selection, `*` and `?`, matches trend name or path below `hst_folder` |
+| `csv_folder` | path | Output folder, created if missing |
+| `timezone` | `local` / `utc` | Timestamps in the CSV. The import requires `local` |
+| `include_na_gated` | `yes` / `no` | Include `<NA>` and `<GATED>` samples |
+| `date_format` | strftime | Date format, must match the importing server |
+| `existing_files` | `ask` / `overwrite` / `skip` | Existing CSV files. `ask` needs a terminal |
+| `cicode_file` | path | Generate a Cicode file with `TrnImportCSV()` calls for the exported trends |
+
+`[Checks]`: plausibility checks against garbage and zeros in the trend files
+
+| Key | Default | Meaning |
+|---|---|---|
+| `skip_nan_inf` | `yes` | Skip NaN / infinite values |
+| `earliest`, `latest` | `1990-01-01`, now + 1 day | Skip samples outside the time window |
+| `check_file_time_range` | `yes` | Skip samples outside the data file's own start/end time |
+| `min_value`, `max_value` | empty | Skip values outside the limits |
+| `warn_on_file_header` | `yes` | Warn about implausible file headers |
+| `invalid_logname` | `filename` | Invalid trend tag in a data file: use the HST file name, or `keep` |
+| `skip_bad_hst_entries` | `yes` | Skip bad entries in an HST file instead of failing the trend |
+
+Relative paths are resolved from the ini file's folder. Everything skipped is
+reported as a warning with a count per reason.
+
+### Command line
+
+Command line arguments take precedence over the ini file.
+
+```
+trend_export.bat                                  all settings from trend_export.ini
+trend_export.bat D:\Data -o D:\Out -y             other input/output folder, overwrite
+trend_export.bat -i Tank_* -x *_test              filter
+trend_export.bat C:\Citect\Data\cpu.hst           a single trend
+trend_export.bat --no-checks                      no plausibility checks (like the original)
+trend_export.bat --help                           all options
+```
+
+Exit code: `0` everything exported without warnings, `1` errors or warnings,
+`130` cancelled. A CSV file is only replaced when its trend was exported
+completely; a cancelled export leaves no partial files.
+
+### Differences from the original VB6 tool
+
+- Command line / ini file instead of a GUI; trends are selected with filters.
+- Local time is converted per timestamp (DST aware); the original used the
+  current UTC offset for all samples.
+- Decimal point is always `.` and the date format is fixed (configurable), not
+  taken from Windows regional settings.
+- Plausibility checks (can be turned off with `--no-checks`).
+
+## Import (Plant SCADA)
+
+1. Add `TrnImportCSV.ci` to the project and compile.
+2. Create the trend tags in the new project (same names as in the CSV headers).
+3. Copy `TrnImportCSV.ini` to the CSV folder and adjust it.
+4. **Verify the table order first** with a test trend, see below.
+5. Run the import in a task, as a user with the trends' privilege:
+
+```cicode
+TaskNew("BatchTrnImportCSVFolder", "^"D:\Trendexport^",0", 0);   // periodic trends
+TaskNew("BatchTrnImportCSVFolder", "^"D:\Trendexport\Event^",1", 0);   // event trends
+```
+
+Or run the Cicode file generated by the export (`cicode_file`), which knows the
+trend type of every file. Progress, errors and skipped samples per reason are
+written to the syslog (`ErrLog`).
+
+| Function | Purpose |
+|---|---|
+| `BatchTrnImportCSVFolder(sFolder, bEventTrend)` | Import all `*.csv` in a folder |
+| `TrnImportCSVTag(sFile, sTag, bEventTrend)` | Import one file, optionally into another tag |
+| `TrnImportCSV(sFile, -1, bEventTrend)` | Used by the generated Cicode file |
+| `TrnImportCSVTest(sTag, iPeriodSec, sStart, bEventTrend)` | Writes 1, 2, 3 to a test trend |
+| `TrnImportCSVAbort()` | Stop the running import |
+| `TrnImportCSVReset()` | Clear the lock if an import task was killed |
+
+### Import settings (`TrnImportCSV.ini`)
+
+Read from the CSV folder at run time (no recompile). Keys: `skip_nan_inf`,
+`earliest`, `latest`, `min_value`, `max_value`, `check_time_order`,
+`abort_after_failed_blocks`. See the comments in the file.
+
+### Verifying the table order
+
+The trend functions' table order could not be verified without a server.
+Write a known pattern to a periodic test trend (10 s period):
+
+```cicode
+TaskNew("TrnImportCSVTest", "^"TEST_IMPORT^",10,^"2026-12-16 08:00:00^",0", 0);
+```
+
+Expected: value **1** at 08:00:00, **2** at 08:00:10, **3** at 08:00:20.
+
+| Result | Action |
+|---|---|
+| 1, 2, 3 at the expected times | OK |
+| 3, 2, 1 at 08:00:20, :30, :40 | Set `ciNewestFirst = 0` in `TrnImportCSV.ci`, recompile, test again |
+| 3, 2, 1 at 08:00:00, :10, :20 | The `Time` argument must be changed (see TODO.md) |
+| Nothing written | See the error code in the syslog |
+
+Test event trends the same way with the last argument `1`.
+
+## Known limitations
+
+See `TODO.md`. Most important: the duplicated local hour when DST ends, and
+re-importing an event trend adds its events again.

@@ -1,0 +1,739 @@
+// TrnImportCSV.ci - imports CSV files from trend_export.py into Plant SCADA trends.
+//
+// CSV format (one trend per file):
+//     DATE,TIME,<trend tag>
+//     2023-11-14,23:13:20.000,1.5
+//
+// Requirements:
+//  - Export in LOCAL time (default in trend_export.py, i.e. without --utc).
+//    DATE is parsed with StrToDate(), which follows the server's date format:
+//    match it with trend_export.py --date-format if the server does not use YYYY-MM-DD.
+//  - The trend tags must exist in the new project (same name as in the CSV header,
+//    or pass a new name with TrnImportCSVTag()).
+//  - Run in a task (the trend functions block), as a user with the trend's privilege:
+//        TaskNew("BatchTrnImportCSVFolder", "^"D:\Trendexport^",0", 0);
+//    Abort: TrnImportCSVAbort(). Only one import can run at a time; if an import task was
+//    killed, clear the lock with TrnImportCSVReset().
+//  - Progress and errors are written to the syslog / Kernel via ErrLog().
+//
+// Plausibility checks are configured in TrnImportCSV.ini in the same folder as
+// the CSV files (read at run time, no recompile needed). Without the file the
+// defaults below are used. Skipped samples are reported per reason.
+//
+// Samples are written in blocks of up to ciBlockSize values. A periodic block
+// consists of consecutive samples with the same spacing; gaps (e.g. removed
+// <NA>/<GATED>) or a changed spacing start a new block.
+//
+// TABLE ORDER - verify before the full import:
+//   ciNewestFirst = 1: Table[0] is the newest value and Time is its timestamp; older values follow.
+//   ciNewestFirst = 0: Table[0] is the oldest value and Time is its timestamp.
+// Run TrnImportCSVTest("<test trend>") in a task and look at the trend: the
+// values 1, 2, 3 should appear in rising order (1 oldest) one hour back.
+// If the order is reversed, set ciNewestFirst = 0 and recompile.
+
+MODULE INT  ciNewestFirst = 1;
+MODULE INT  ciBlockSize = 1000;
+MODULE INT  ciMaxLoggedErrors = 10;
+MODULE STRING csIniName = "TrnImportCSV.ini";
+
+// Settings (from TrnImportCSV.ini, see _TrnLoadSettings for defaults)
+MODULE INT  mbSkipNanInf = 1;
+MODULE INT  miEarliest = 0;
+MODULE INT  mbHasEarliest = 0;
+MODULE INT  miLatest = 0;
+MODULE INT  mbHasLatest = 0;
+MODULE REAL mrMinValue = 0;
+MODULE INT  mbHasMin = 0;
+MODULE REAL mrMaxValue = 0;
+MODULE INT  mbHasMax = 0;
+MODULE INT  mbCheckOrder = 1;
+MODULE INT  miMaxConsecFailed = 3;
+MODULE REAL mrIniNumber = 0;
+
+MODULE INT  miAbort = 0;
+MODULE INT  mbBusy = 0;           // one import at a time: all state is module-level
+MODULE INT  miTime = 0;
+MODULE INT  miMS = 0;
+MODULE REAL mrValue = 0;
+MODULE INT  miLastTime = 0;
+MODULE INT  miLastMS = 0;
+MODULE INT  mbHasLast = 0;
+
+// Staging buffer in chronological order (index 0 = oldest)
+MODULE REAL maBufValue[1000];
+MODULE INT  maBufTime[1000];
+MODULE INT  maBufMS[1000];
+MODULE INT  miBufCount = 0;
+MODULE INT  miBufSpacingMs = 0;
+
+// Tables passed to the trend functions, in the order given by ciNewestFirst
+MODULE REAL maOutValue[1000];
+MODULE INT  maOutTime[1000];
+MODULE INT  maOutMS[1000];
+
+MODULE STRING msBlockFirstLine = "";
+
+// Counters per file
+MODULE INT  miOk = 0;
+MODULE INT  miFailed = 0;
+MODULE INT  miFailedBlocks = 0;
+MODULE INT  miConsecFailed = 0;
+MODULE INT  miSkipNaGated = 0;
+MODULE INT  miSkipFormat = 0;
+MODULE INT  miSkipBadTime = 0;
+MODULE INT  miSkipNanInf = 0;
+MODULE INT  miSkipValueRange = 0;
+MODULE INT  miSkipTimeRange = 0;
+MODULE INT  miSkipOrder = 0;
+
+// _TrnCsvParse results (the CASE values in TrnImportCSVTag must match)
+MODULE INT  ciParseOk = 1;
+MODULE INT  ciParseEmpty = 0;
+MODULE INT  ciParseNaGated = -1;
+MODULE INT  ciParseFormat = -2;
+MODULE INT  ciParseBadTime = -3;
+MODULE INT  ciParseNanInf = -4;
+
+
+PRIVATE
+STRING FUNCTION _TrnCsvChomp(STRING sLine)
+    WHILE StrLength(sLine) > 0 AND (StrRight(sLine, 1) = CharToStr(13) OR StrRight(sLine, 1) = CharToStr(10)) DO
+        sLine = StrLeft(sLine, StrLength(sLine) - 1);
+    END
+    RETURN sLine;
+END
+
+
+PRIVATE
+STRING FUNCTION _TrnDirOf(STRING sFile)
+    INT iPos;
+    INT iLast = -1;
+
+    iPos = StrSearch(0, sFile, "\");
+    WHILE iPos >= 0 DO
+        iLast = iPos;
+        iPos = StrSearch(iPos + 1, sFile, "\");
+    END
+    IF iLast < 0 THEN
+        RETURN "";
+    END
+    RETURN StrLeft(sFile, iLast + 1);
+END
+
+
+// Returns 1/0, bDefault for an empty value, or bDefault with a log entry for an invalid value.
+PRIVATE
+INT FUNCTION _TrnIniBool(STRING sKey, STRING sVal, INT bDefault)
+    sVal = StrLower(StrTrim(sVal));
+    IF sVal = "" THEN
+        RETURN bDefault;
+    END
+    IF sVal = "yes" OR sVal = "y" OR sVal = "true" OR sVal = "1" THEN
+        RETURN 1;
+    END
+    IF sVal = "no" OR sVal = "n" OR sVal = "false" OR sVal = "0" THEN
+        RETURN 0;
+    END
+    ErrLog("TrnImportCSV: invalid value in " + csIniName + ": " + sKey + " = " + sVal
+           + " (use yes or no), default " + IntToStr(bDefault) + " used");
+    RETURN bDefault;
+END
+
+
+// Parses a number setting. Returns 1 and sets mrIniNumber if valid, otherwise logs and returns 0.
+PRIVATE
+INT FUNCTION _TrnIniNumber(STRING sKey, STRING sVal)
+    INT iErr;
+
+    IF StrSearch(0, "0123456789+-.", StrLeft(sVal, 1)) < 0 THEN
+        iErr = 1;
+    ELSE
+        ErrSet(1);
+        mrIniNumber = StrToReal(sVal);
+        iErr = IsError();
+        ErrSet(0);
+    END
+    IF iErr <> 0 THEN
+        ErrLog("TrnImportCSV: invalid number in " + csIniName + ": " + sKey + " = " + sVal + " (ignored)");
+        RETURN 0;
+    END
+    RETURN 1;
+END
+
+
+// "YYYY-MM-DD" or "YYYY-MM-DD HH:MM[:SS]" in the server's date format. Returns -1 if invalid.
+PRIVATE
+INT FUNCTION _TrnIniTime(STRING sVal)
+    INT    iSpace;
+    INT    iTime;
+    INT    iErr;
+    STRING sDate;
+    STRING sClock = "00:00:00";
+
+    sVal = StrTrim(sVal);
+    iSpace = StrSearch(0, sVal, " ");
+    IF iSpace >= 0 THEN
+        sDate  = StrLeft(sVal, iSpace);
+        sClock = StrTrim(StrMid(sVal, iSpace + 1, StrLength(sVal) - iSpace - 1));
+    ELSE
+        sDate = sVal;
+    END
+    ErrSet(1);
+    iTime = StrToDate(sDate) + StrToTime(sClock);
+    iErr = IsError();
+    ErrSet(0);
+    IF iErr <> 0 THEN
+        RETURN -1;
+    END
+    RETURN iTime;
+END
+
+
+// Loads TrnImportCSV.ini from sDir (key = value, ';' comments, [sections] ignored).
+PRIVATE
+FUNCTION _TrnLoadSettings(STRING sDir)
+    INT    hFile;
+    INT    iEq;
+    INT    iTime;
+    STRING sLine;
+    STRING sKey;
+    STRING sVal;
+
+    mbSkipNanInf = 1;
+    miEarliest = 631152000;           // 1990-01-01, independent of the server's date format
+    mbHasEarliest = 1;
+    mbHasLatest = 0;
+    mbHasMin = 0;
+    mbHasMax = 0;
+    mbCheckOrder = 1;
+    miMaxConsecFailed = 3;
+
+    hFile = FileOpen(sDir + csIniName, "r");
+    IF hFile = -1 THEN
+        ErrLog("TrnImportCSV: " + sDir + csIniName + " not found, using default settings");
+    ELSE
+        WHILE NOT FileEOF(hFile) DO
+            sLine = StrTrim(_TrnCsvChomp(FileReadLn(hFile)));
+            iEq = StrSearch(0, sLine, "=");
+            IF sLine <> "" AND StrLeft(sLine, 1) <> ";" AND StrLeft(sLine, 1) <> "[" AND iEq > 0 THEN
+                sKey = StrLower(StrTrim(StrLeft(sLine, iEq)));
+                sVal = StrMid(sLine, iEq + 1, StrLength(sLine) - iEq - 1);
+                IF StrSearch(0, sVal, ";") >= 0 THEN
+                    sVal = StrLeft(sVal, StrSearch(0, sVal, ";"));
+                END
+                sVal = StrTrim(sVal);
+
+                IF sKey = "skip_nan_inf" THEN
+                    mbSkipNanInf = _TrnIniBool(sKey, sVal, 1);
+                ELSE IF sKey = "earliest" OR sKey = "latest" THEN
+                    IF sVal = "" THEN
+                        IF sKey = "earliest" THEN
+                            mbHasEarliest = 0;
+                        ELSE
+                            mbHasLatest = 0;
+                        END
+                    ELSE
+                        iTime = _TrnIniTime(sVal);
+                        IF iTime < 0 THEN
+                            ErrLog("TrnImportCSV: invalid time in " + csIniName + ": " + sKey + " = " + sVal + " (ignored)");
+                        ELSE IF sKey = "earliest" THEN
+                            miEarliest = iTime;
+                            mbHasEarliest = 1;
+                        ELSE
+                            miLatest = iTime;
+                            mbHasLatest = 1;
+                        END END
+                    END
+                ELSE IF sKey = "min_value" THEN
+                    mbHasMin = 0;
+                    IF sVal <> "" THEN
+                        IF _TrnIniNumber(sKey, sVal) THEN
+                            mrMinValue = mrIniNumber;
+                            mbHasMin = 1;
+                        END
+                    END
+                ELSE IF sKey = "max_value" THEN
+                    mbHasMax = 0;
+                    IF sVal <> "" THEN
+                        IF _TrnIniNumber(sKey, sVal) THEN
+                            mrMaxValue = mrIniNumber;
+                            mbHasMax = 1;
+                        END
+                    END
+                ELSE IF sKey = "check_time_order" THEN
+                    mbCheckOrder = _TrnIniBool(sKey, sVal, 1);
+                ELSE IF sKey = "abort_after_failed_blocks" THEN
+                    IF sVal <> "" THEN
+                        IF _TrnIniNumber(sKey, sVal) THEN
+                            miMaxConsecFailed = mrIniNumber;
+                        END
+                    END
+                ELSE
+                    ErrLog("TrnImportCSV: unknown setting in " + csIniName + ": " + sKey);
+                END END END END END END
+            END
+        END
+        FileClose(hFile);
+    END
+
+    IF NOT mbHasLatest THEN
+        miLatest = TimeCurrent() + 86400;
+        mbHasLatest = 1;
+    END
+    IF mbHasMin AND mbHasMax AND mrMinValue > mrMaxValue THEN
+        ErrLog("TrnImportCSV: min_value is greater than max_value in " + csIniName + ", value limits ignored");
+        mbHasMin = 0;
+        mbHasMax = 0;
+    END
+END
+
+
+// Parses "DATE,TIME[.ms],VALUE" into miTime/miMS/mrValue. Returns one of the ciParse* codes.
+PRIVATE
+INT FUNCTION _TrnCsvParse(STRING sLine)
+    INT    iC1;
+    INT    iC2;
+    INT    iDot;
+    INT    iErr;
+    STRING sDate;
+    STRING sTime;
+    STRING sVal;
+    STRING sUpper;
+
+    IF sLine = "" THEN
+        RETURN ciParseEmpty;
+    END
+    iC1 = StrSearch(0, sLine, ",");
+    IF iC1 < 0 THEN
+        RETURN ciParseFormat;
+    END
+    iC2 = StrSearch(iC1 + 1, sLine, ",");
+    IF iC2 < 0 THEN
+        RETURN ciParseFormat;
+    END
+
+    sDate = StrLeft(sLine, iC1);
+    sTime = StrMid(sLine, iC1 + 1, iC2 - iC1 - 1);
+    sVal  = StrTrim(StrMid(sLine, iC2 + 1, StrLength(sLine) - iC2 - 1));
+
+    IF sVal = "" THEN
+        RETURN ciParseFormat;
+    END
+    IF StrLeft(sVal, 1) = "<" THEN
+        RETURN ciParseNaGated;
+    END
+    sUpper = StrUpper(sVal);
+    IF StrSearch(0, sUpper, "NAN") >= 0 OR StrSearch(0, sUpper, "INF") >= 0 THEN
+        RETURN ciParseNanInf;
+    END
+    IF StrSearch(0, "0123456789+-.", StrLeft(sVal, 1)) < 0 THEN
+        RETURN ciParseFormat;
+    END
+
+    iDot = StrSearch(0, sTime, ".");
+    IF iDot >= 0 THEN
+        miMS  = StrToInt(StrMid(sTime, iDot + 1, 3));
+        sTime = StrLeft(sTime, iDot);
+    ELSE
+        miMS = 0;
+    END
+    IF miMS < 0 OR miMS > 999 THEN
+        RETURN ciParseBadTime;
+    END
+
+    ErrSet(1);
+    miTime = StrToDate(sDate) + StrToTime(sTime);
+    iErr = IsError();
+    ErrSet(0);
+    IF iErr <> 0 THEN
+        RETURN ciParseBadTime;
+    END
+
+    ErrSet(1);
+    mrValue = StrToReal(sVal);
+    iErr = IsError();
+    ErrSet(0);
+    IF iErr <> 0 THEN
+        RETURN ciParseFormat;
+    END
+    RETURN ciParseOk;
+END
+
+
+// Applies the plausibility checks to the parsed sample. Returns 1 if it should be written.
+PRIVATE
+INT FUNCTION _TrnCheckSample()
+    IF mbHasMin AND mrValue < mrMinValue THEN
+        miSkipValueRange = miSkipValueRange + 1;
+        RETURN 0;
+    END
+    IF mbHasMax AND mrValue > mrMaxValue THEN
+        miSkipValueRange = miSkipValueRange + 1;
+        RETURN 0;
+    END
+    IF (mbHasEarliest AND miTime < miEarliest) OR (mbHasLatest AND miTime > miLatest) THEN
+        miSkipTimeRange = miSkipTimeRange + 1;
+        RETURN 0;
+    END
+    IF mbCheckOrder AND mbHasLast THEN
+        IF miTime < miLastTime OR (miTime = miLastTime AND miMS <= miLastMS) THEN
+            miSkipOrder = miSkipOrder + 1;
+            RETURN 0;
+        END
+    END
+    miLastTime = miTime;
+    miLastMS = miMS;
+    mbHasLast = 1;
+    RETURN 1;
+END
+
+
+// Writes the staging buffer as one block and empties it.
+PRIVATE
+FUNCTION _TrnFlush(STRING sTag, INT bEventTrend)
+    INT  n;
+    INT  i;
+    INT  j;
+    INT  iErr;
+    INT  iRet;
+    REAL rPeriod;
+
+    n = miBufCount;
+    IF n = 0 THEN
+        RETURN;
+    END
+
+    FOR i = 0 TO n - 1 DO
+        IF ciNewestFirst THEN
+            j = n - 1 - i;
+        ELSE
+            j = i;
+        END
+        maOutValue[i] = maBufValue[j];
+        maOutTime[i]  = maBufTime[j];
+        maOutMS[i]    = maBufMS[j];
+    END
+
+    IF n > 1 THEN
+        rPeriod = miBufSpacingMs / 1000.0;
+    ELSE
+        rPeriod = 0;
+    END
+
+    ErrSet(1);
+    IF bEventTrend THEN
+        iRet = TrnEventSetTableMS(sTag, 0, 0, n, maOutValue, maOutTime, maOutMS);
+    ELSE
+        iRet = TrnSetTable(sTag, maOutTime[0], rPeriod, n, maOutValue, maOutMS[0]);
+    END
+    iErr = IsError();
+    ErrSet(0);
+
+    IF iErr <> 0 THEN
+        miFailed = miFailed + n;
+        miFailedBlocks = miFailedBlocks + 1;
+        miConsecFailed = miConsecFailed + 1;
+        IF miFailedBlocks <= ciMaxLoggedErrors THEN
+            ErrLog("TrnImportCSV: " + sTag + " error " + IntToStr(iErr) + " writing block of " + IntToStr(n)
+                   + " samples starting at line: " + msBlockFirstLine);
+        END
+    ELSE
+        miOk = miOk + n;
+        miConsecFailed = 0;
+    END
+
+    miBufCount = 0;
+    miBufSpacingMs = 0;
+END
+
+
+// Adds the parsed sample (miTime/miMS/mrValue) to the buffer, flushing first if it does not fit the block.
+PRIVATE
+FUNCTION _TrnAppend(STRING sTag, INT bEventTrend, STRING sLine)
+    INT iSpacing;
+
+    IF miBufCount > 0 AND (NOT bEventTrend) THEN
+        iSpacing = miTime - maBufTime[miBufCount - 1];
+        IF iSpacing > 86400 OR iSpacing < 0 THEN
+            iSpacing = -1;
+        ELSE
+            iSpacing = iSpacing * 1000 + (miMS - maBufMS[miBufCount - 1]);
+        END
+        IF iSpacing <= 0 THEN
+            _TrnFlush(sTag, bEventTrend);
+        ELSE
+            IF miBufCount = 1 THEN
+                miBufSpacingMs = iSpacing;
+            ELSE
+                IF iSpacing <> miBufSpacingMs THEN
+                    _TrnFlush(sTag, bEventTrend);
+                END
+            END
+        END
+    END
+
+    IF miBufCount >= ciBlockSize THEN
+        _TrnFlush(sTag, bEventTrend);
+    END
+
+    IF miBufCount = 0 THEN
+        msBlockFirstLine = sLine;
+    END
+    maBufValue[miBufCount] = mrValue;
+    maBufTime[miBufCount]  = miTime;
+    maBufMS[miBufCount]    = miMS;
+    miBufCount = miBufCount + 1;
+END
+
+
+PRIVATE
+FUNCTION _TrnResetCounters()
+    miOk = 0;
+    miFailed = 0;
+    miFailedBlocks = 0;
+    miConsecFailed = 0;
+    miSkipNaGated = 0;
+    miSkipFormat = 0;
+    miSkipBadTime = 0;
+    miSkipNanInf = 0;
+    miSkipValueRange = 0;
+    miSkipTimeRange = 0;
+    miSkipOrder = 0;
+    miBufCount = 0;
+    miBufSpacingMs = 0;
+    mbHasLast = 0;
+END
+
+
+PRIVATE
+STRING FUNCTION _TrnSkipReport()
+    STRING s = "";
+
+    IF miSkipNaGated > 0 THEN
+        s = s + " NA/GATED=" + IntToStr(miSkipNaGated);
+    END
+    IF miSkipFormat > 0 THEN
+        s = s + " malformed=" + IntToStr(miSkipFormat);
+    END
+    IF miSkipBadTime > 0 THEN
+        s = s + " invalid_time=" + IntToStr(miSkipBadTime);
+    END
+    IF miSkipNanInf > 0 THEN
+        s = s + " NaN/INF=" + IntToStr(miSkipNanInf);
+    END
+    IF miSkipValueRange > 0 THEN
+        s = s + " outside_min/max=" + IntToStr(miSkipValueRange);
+    END
+    IF miSkipTimeRange > 0 THEN
+        s = s + " outside_earliest/latest=" + IntToStr(miSkipTimeRange);
+    END
+    IF miSkipOrder > 0 THEN
+        s = s + " wrong_time_order=" + IntToStr(miSkipOrder);
+    END
+    IF s = "" THEN
+        RETURN " none";
+    END
+    RETURN s;
+END
+
+
+// Imports one CSV file (called with mbBusy held). See TrnImportCSVTag.
+PRIVATE
+INT FUNCTION _TrnImportFile(STRING sFile, STRING sTag, INT bEventTrend)
+    INT    hFile;
+    INT    iParse;
+    INT    bAborted = 0;
+    STRING sLine;
+
+    _TrnLoadSettings(_TrnDirOf(sFile));
+
+    hFile = FileOpen(sFile, "r");
+    IF hFile = -1 THEN
+        ErrLog("TrnImportCSV: cannot open " + sFile);
+        RETURN -1;
+    END
+
+    sLine = _TrnCsvChomp(FileReadLn(hFile));
+    IF StrLeft(sLine, 10) <> "DATE,TIME," THEN
+        ErrLog("TrnImportCSV: header line DATE,TIME,<tag> missing in " + sFile);
+        FileClose(hFile);
+        RETURN -1;
+    END
+    IF sTag = "" THEN
+        sTag = StrTrim(StrMid(sLine, 10, StrLength(sLine) - 10));
+    END
+    IF sTag = "" OR StrSearch(0, sTag, "<") >= 0 OR StrSearch(0, sTag, ",") >= 0 OR StrSearch(0, sTag, " ") >= 0 THEN
+        ErrLog("TrnImportCSV: invalid tag name '" + sTag + "' in " + sFile + ", file not imported");
+        FileClose(hFile);
+        RETURN -1;
+    END
+
+    ErrLog("TrnImportCSV: " + sFile + " -> " + sTag);
+    _TrnResetCounters();
+
+    WHILE NOT FileEOF(hFile) AND miAbort = 0 AND bAborted = 0 DO
+        sLine = _TrnCsvChomp(FileReadLn(hFile));
+        iParse = _TrnCsvParse(sLine);
+
+        SELECT CASE iParse
+        CASE 1      // ciParseOk
+            IF _TrnCheckSample() THEN
+                _TrnAppend(sTag, bEventTrend, sLine);
+            END
+        CASE -1     // ciParseNaGated
+            miSkipNaGated = miSkipNaGated + 1;
+        CASE -2     // ciParseFormat
+            miSkipFormat = miSkipFormat + 1;
+        CASE -3     // ciParseBadTime
+            miSkipBadTime = miSkipBadTime + 1;
+        CASE -4     // ciParseNanInf
+            IF mbSkipNanInf THEN
+                miSkipNanInf = miSkipNanInf + 1;
+            ELSE
+                miSkipFormat = miSkipFormat + 1;
+            END
+        END SELECT
+
+        IF miMaxConsecFailed > 0 AND miConsecFailed >= miMaxConsecFailed THEN
+            ErrLog("TrnImportCSV: " + sTag + " " + IntToStr(miConsecFailed)
+                   + " consecutive blocks failed, file aborted (does the trend exist and does the user have the privilege?)");
+            bAborted = 1;
+        END
+    END
+
+    IF miAbort = 0 AND bAborted = 0 THEN
+        _TrnFlush(sTag, bEventTrend);
+    END
+    miBufCount = 0;
+
+    FileClose(hFile);
+
+    ErrLog("TrnImportCSV: " + sTag + " done, written=" + IntToStr(miOk) + " failed=" + IntToStr(miFailed)
+           + " skipped:" + _TrnSkipReport());
+    IF bAborted THEN
+        RETURN -1;
+    END
+    RETURN miFailed;
+END
+
+
+// Imports one CSV file. sTag = "" uses the trend tag from the CSV header.
+// bEventTrend = 1 for event trends (TrnEventSetTableMS), 0 for periodic trends (TrnSetTable).
+// Returns the number of samples that could not be written, or -1 if the file could not be imported.
+INT FUNCTION TrnImportCSVTag(STRING sFile, STRING sTag = "", INT bEventTrend = 0)
+    INT iRet;
+
+    IF mbBusy THEN
+        ErrLog("TrnImportCSV: another import is running, " + sFile + " not imported");
+        RETURN -1;
+    END
+    mbBusy = 1;
+    miAbort = 0;
+    iRet = _TrnImportFile(sFile, sTag, bEventTrend);
+    mbBusy = 0;
+    RETURN iRet;
+END
+
+
+// Writes the values 1, 2, 3 to a test trend as one block, at sStart, sStart + iPeriodSec and
+// sStart + 2 * iPeriodSec. sStart uses the server's date format plus HH:MM:SS, e.g. "2026-12-16 08:00:00";
+// empty = one hour back. Expected result in the trend: 1 at sStart, 2 and 3 after it.
+// Use iPeriodSec = the test trend's sample period. bEventTrend = 1 tests TrnEventSetTableMS on an event trend.
+FUNCTION TrnImportCSVTest(STRING sTag, INT iPeriodSec = 10, STRING sStart = "", INT bEventTrend = 0)
+    INT i;
+    INT iStart;
+
+    IF mbBusy THEN
+        ErrLog("TrnImportCSVTest: an import is running, test not started");
+        RETURN;
+    END
+
+    IF sStart = "" THEN
+        iStart = TimeCurrent() - 3600;
+        iStart = iStart - (iStart MOD iPeriodSec);
+    ELSE
+        iStart = _TrnIniTime(sStart);
+        IF iStart < 0 THEN
+            ErrLog("TrnImportCSVTest: invalid start time '" + sStart + "'");
+            RETURN;
+        END
+    END
+
+    mbBusy = 1;
+    _TrnResetCounters();
+
+    FOR i = 0 TO 2 DO
+        miTime  = iStart + i * iPeriodSec;
+        miMS    = 0;
+        mrValue = i + 1;
+        _TrnAppend(sTag, bEventTrend, "test " + IntToStr(i + 1));
+    END
+    _TrnFlush(sTag, bEventTrend);
+    mbBusy = 0;
+
+    ErrLog("TrnImportCSVTest: " + sTag + " written=" + IntToStr(miOk) + " failed=" + IntToStr(miFailed)
+           + ", ciNewestFirst=" + IntToStr(ciNewestFirst) + ", event=" + IntToStr(bEventTrend)
+           + ", start=" + sStart + ". Expected: 1 at start, then 2 and 3 every " + IntToStr(iPeriodSec) + " s");
+END
+
+
+// Compatible with the Cicode file that trend_export.py --cicode generates: TrnImportCSV("<file>", -1, <0|1>)
+INT FUNCTION TrnImportCSV(STRING sFile, INT iReserved = -1, INT bEventTrend = 0)
+    RETURN TrnImportCSVTag(sFile, "", bEventTrend);
+END
+
+
+// Imports all *.csv in a folder (not subfolders).
+INT FUNCTION BatchTrnImportCSVFolder(STRING sFolder, INT bEventTrend = 0)
+    STRING sDir;
+    STRING sFile;
+    INT    iFiles = 0;
+    INT    iFailedFiles = 0;
+
+    IF mbBusy THEN
+        ErrLog("TrnImportCSV: another import is running, " + sFolder + " not imported");
+        RETURN -1;
+    END
+    mbBusy = 1;
+    miAbort = 0;
+    sDir = sFolder;
+    IF StrRight(sDir, 1) <> "\" THEN
+        sDir = sDir + "\";
+    END
+
+    sFile = FileFind(sDir + "*.csv", 0);
+    WHILE sFile <> "" AND miAbort = 0 DO
+        IF StrSearch(0, sFile, "\") < 0 THEN
+            sFile = sDir + sFile;
+        END
+        iFiles = iFiles + 1;
+        IF _TrnImportFile(sFile, "", bEventTrend) <> 0 THEN
+            iFailedFiles = iFailedFiles + 1;
+        END
+        sFile = FileFind("", 0);
+    END
+
+    IF miAbort THEN
+        ErrLog("TrnImportCSV: cancelled");
+    END
+    ErrLog("TrnImportCSV: batch done, files=" + IntToStr(iFiles) + " with errors=" + IntToStr(iFailedFiles));
+    mbBusy = 0;
+    RETURN iFailedFiles;
+END
+
+
+// Stops the running import after the current line. A batch stops completely; with the
+// generated Cicode file (one TrnImportCSV call per file) only the current file stops.
+FUNCTION TrnImportCSVAbort()
+    miAbort = 1;
+END
+
+
+// Clears the "import running" flag if a task running an import was killed (TaskKill) or halted
+// by a Cicode error; otherwise all later imports are refused with "another import is running".
+FUNCTION TrnImportCSVReset()
+    mbBusy = 0;
+    miAbort = 0;
+    miBufCount = 0;
+    ErrLog("TrnImportCSV: reset");
+END
