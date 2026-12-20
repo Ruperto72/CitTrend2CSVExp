@@ -25,6 +25,8 @@
 // A file imported completely without failed samples gets a marker file <file>.done
 // next to it and is skipped by later runs (ciSkipImported). An aborted or failed file
 // gets no marker and is imported again from the start. Delete *.done to import again.
+// A file whose trend tag does not exist gets <file>.missing instead (ciMarkMissingTrend)
+// and is skipped as well. Delete *.missing to try those files again.
 //
 // Samples are written in blocks of up to ciBlockSize values. A periodic block
 // consists of consecutive samples with the same spacing; gaps (e.g. removed
@@ -33,8 +35,8 @@
 // TABLE ORDER:
 //   ciNewestFirst = 1: Table[0] is the newest value and Time is its timestamp; older values follow.
 //   ciNewestFirst = 0: Table[0] is the oldest value and Time is its timestamp.
-// ciNewestFirst = 1 is verified for periodic trends (TrnSetTable) on a Plant SCADA server.
-// Event trends (TrnEventSetTableMS) are not verified yet: run
+// ciNewestFirst = 1 is verified for periodic (TrnSetTable) and event (TrnEventSetTableMS)
+// trends on Plant SCADA servers. To test another version, run
 // TrnImportCSVTest("<test trend>", 10, "", 1) in a task and look at the trend: the
 // values 1, 2, 3 should appear in rising order (1 oldest) one hour back.
 
@@ -66,6 +68,11 @@ MODULE INT    ciAbortAfterFailedBlocks = 3;
 // Skip CSV files that have a <file>.done marker, and write the marker after a complete
 // import without failed samples (1 = yes, 0 = no).
 MODULE INT    ciSkipImported = 1;
+// If not a single sample of a file could be written and the trend tag does not exist,
+// write a <file>.missing marker (1 = yes, 0 = no). Requires ciSkipImported = 1.
+// Files with a .missing marker are skipped like .done files whenever ciSkipImported = 1.
+// Delete *.missing to try those files again.
+MODULE INT    ciMarkMissingTrend = 1;
 // Trace output (Kernel via TraceMsg and syslog via ErrLog):
 // 0 = summaries and errors only, 1 = + start, folders, progress and the first block of each file,
 // 2 = + every block write and the first ciMaxLoggedErrors skipped lines per file.
@@ -83,6 +90,7 @@ MODULE INT  mbHasMax = 0;
 
 MODULE INT  miAbort = 0;
 MODULE INT  miSkippedFiles = 0;
+MODULE INT  miMissingFiles = 0;
 MODULE INT  miBatchFiles = 0;
 MODULE INT  miBatchFailed = 0;
 MODULE INT  mbBusy = 0;           // one import at a time: all state is module-level
@@ -546,18 +554,70 @@ FUNCTION _TrnMarkImported(STRING sFile, STRING sTag)
 END
 
 
+// Returns 1 if the <file>.missing marker exists.
+PRIVATE
+INT FUNCTION _TrnIsMissing(STRING sFile)
+    INT hFile;
+
+    hFile = _TrnFileOpen(sFile + ".missing", "r");
+    IF hFile = -1 THEN
+        RETURN 0;
+    END
+    FileClose(hFile);
+    RETURN 1;
+END
+
+
+// Writes the <file>.missing marker.
+PRIVATE
+FUNCTION _TrnMarkMissing(STRING sFile, STRING sTag, INT iErr)
+    INT hFile;
+
+    hFile = _TrnFileOpen(sFile + ".missing", "w");
+    IF hFile = -1 THEN
+        _TrnLog("TrnImportCSV: cannot write " + sFile + ".missing, the file will be imported again next time");
+        RETURN;
+    END
+    FileWriteLn(hFile, sTag + " trend not found, error=" + IntToStr(iErr));
+    FileClose(hFile);
+END
+
+
+// Returns 0 if the trend tag exists, otherwise the Cicode error of TrnGetPeriod.
+// TrnGetPeriod raises an error (IsError) for an unknown trend tag.
+PRIVATE
+INT FUNCTION _TrnTrendError(STRING sTag)
+    INT  iErr;
+    REAL rPeriod;
+
+    ErrSet(1);
+    rPeriod = TrnGetPeriod(sTag);
+    iErr = IsError();
+    ErrSet(0);
+    _TrnTrace(1, sTag + " existence check: TrnGetPeriod=" + RealToStr(rPeriod, 0, 3) + " err=" + IntToStr(iErr));
+    RETURN iErr;
+END
+
+
 // Imports one CSV file (called with mbBusy held). See TrnImportCSVTag.
-// Returns 0 without importing if the file has a .done marker (and ciSkipImported = 1).
+// Returns 0 without importing if the file has a .done or .missing marker (and ciSkipImported = 1),
+// and 0 if the trend tag does not exist and the .missing marker was written.
 PRIVATE
 INT FUNCTION _TrnImportFile(STRING sFile, STRING sTag, INT bEventTrend)
     INT    hFile;
     INT    iParse;
     INT    bAborted = 0;
+    INT    iErr;
     STRING sLine;
 
     IF ciSkipImported AND _TrnIsImported(sFile) THEN
         _TrnLog("TrnImportCSV: " + sFile + " already imported (" + sFile + ".done), skipped");
         miSkippedFiles = miSkippedFiles + 1;
+        RETURN 0;
+    END
+    IF ciSkipImported AND _TrnIsMissing(sFile) THEN
+        _TrnLog("TrnImportCSV: " + sFile + " trend not found earlier (" + sFile + ".missing), skipped");
+        miMissingFiles = miMissingFiles + 1;
         RETURN 0;
     END
 
@@ -640,6 +700,16 @@ INT FUNCTION _TrnImportFile(STRING sFile, STRING sTag, INT bEventTrend)
 
     _TrnLog("TrnImportCSV: " + sTag + " done, lines=" + IntToStr(miLines) + " blocks=" + IntToStr(miBlocks)
            + " written=" + IntToStr(miOk) + " failed=" + IntToStr(miFailed) + " skipped:" + _TrnSkipReport());
+    IF ciSkipImported AND ciMarkMissingTrend AND miAbort = 0 AND miOk = 0 AND miFailedBlocks > 0 THEN
+        iErr = _TrnTrendError(sTag);
+        IF iErr <> 0 THEN
+            _TrnLog("TrnImportCSV: " + sTag + " trend not found (error " + IntToStr(iErr) + "), "
+                   + sFile + ".missing written");
+            _TrnMarkMissing(sFile, sTag, iErr);
+            miMissingFiles = miMissingFiles + 1;
+            RETURN 0;
+        END
+    END
     IF bAborted OR miAbort THEN
         RETURN -1;
     END
@@ -653,7 +723,8 @@ END
 // Imports one CSV file. sTag = "" uses the trend tag from the CSV header.
 // bEventTrend = 1 for event trends (TrnEventSetTableMS), 0 for periodic trends (TrnSetTable).
 // Returns the number of samples that could not be written, or -1 if the file could not be imported
-// or was aborted. Returns 0 for a file skipped because of its .done marker.
+// or was aborted. Returns 0 for a file skipped because of its .done or .missing marker,
+// and for a file whose trend tag does not exist (.missing written, ciMarkMissingTrend).
 INT FUNCTION TrnImportCSVTag(STRING sFile, STRING sTag = "", INT bEventTrend = 0)
     INT iRet;
 
@@ -789,6 +860,7 @@ INT FUNCTION BatchTrnImportCSVFolder(STRING sFolder, INT bEventTrend = -1)
     mbBusy = 1;
     miAbort = 0;
     miSkippedFiles = 0;
+    miMissingFiles = 0;
     miBatchFiles = 0;
     miBatchFailed = 0;
     sDir = sFolder;
@@ -811,7 +883,7 @@ INT FUNCTION BatchTrnImportCSVFolder(STRING sFolder, INT bEventTrend = -1)
         _TrnLog("TrnImportCSV: cancelled");
     END
     _TrnLog("TrnImportCSV: batch done, files=" + IntToStr(miBatchFiles) + " already imported=" + IntToStr(miSkippedFiles)
-           + " with errors=" + IntToStr(miBatchFailed));
+           + " trend not found=" + IntToStr(miMissingFiles) + " with errors=" + IntToStr(miBatchFailed));
     mbBusy = 0;
     RETURN miBatchFailed;
 END

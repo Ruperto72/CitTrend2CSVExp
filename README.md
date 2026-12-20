@@ -14,9 +14,8 @@ filters, and plausibility checks skip garbage and zeros in the trend files.
    server's date format) in `trend_export.ini` and run `trend_export.bat`.
 2. Copy the export folder (`csv_folder`, including its subfolder `Event`) to the
    new server, e.g. to `D:\Trendexport`.
-3. **New server:** add `TrnImportCSV.ci` to the project, compile, create the trend
-   tags and, if you import event trends, verify their table order with a test
-   trend (see below).
+3. **New server:** add `TrnImportCSV.ci` to the project, compile and create the
+   trend tags.
 4. Import everything with one call, in a task:
    `TaskNew("BatchTrnImportCSVFolder", "^"D:\Trendexport^"", 0);`
    If the import is aborted, run the same call again: imported files are skipped.
@@ -111,8 +110,7 @@ regional settings.
 
 1. Adjust the settings at the top of `TrnImportCSV.ci`, add it to the project and compile.
 2. Create the trend tags in the new project (same names as in the CSV headers).
-3. **Event trends:** verify the table order first with a test trend, see below.
-4. Run the import in a task, as a user with the trends' privilege. One call
+3. Run the import in a task, as a user with the trends' privilege. One call
    imports the export folder as periodic trends and its subfolder `Event` as
    event trends:
 
@@ -129,6 +127,12 @@ A file imported completely without failed samples gets a marker file
 `<file>.csv.done` (tag and counters) and is skipped by later runs, so an aborted
 import can simply be started again. Aborted or failed files get no marker and are
 imported again from the start. Delete the `.done` files to import again.
+
+If not a single sample of a file could be written and its trend tag does not exist on
+the new server, the file gets a marker `<file>.csv.missing` instead and is skipped
+by later runs as well (`ciMarkMissingTrend`). The batch summary counts these files as
+"trend not found". Delete the `.missing` files to try them again, e.g. after
+creating the trends.
 
 Progress, errors and skipped samples per reason are written to the syslog (`ErrLog`)
 and the Kernel (`TraceMsg`); the amount is set by `ciTraceLevel`.
@@ -156,14 +160,15 @@ MODULE variables in the "Settings" section at the top of `TrnImportCSV.ci`
 | `ciUseMaxValue`, `crMaxValue` | `0`, `0` | Skip values above `crMaxValue` if enabled |
 | `ciCheckTimeOrder` | `1` | Skip samples not later than the previous one |
 | `ciAbortAfterFailedBlocks` | `3` | Abort a file after this many consecutive failed blocks; `0` = never |
-| `ciSkipImported` | `1` | Skip files with a `.done` marker, write the marker after a complete import |
+| `ciSkipImported` | `1` | Skip files with a `.done` or `.missing` marker, write `.done` after a complete import |
+| `ciMarkMissingTrend` | `1` | Write `<file>.missing` if nothing could be written and the trend tag does not exist (needs `ciSkipImported = 1`); files with a `.missing` marker are skipped like `.done` files |
 | `ciTraceLevel` | `1` | `0` = summaries and errors, `1` = + start, folders, progress, first block per file, `2` = + every block and the first skipped lines per file |
 | `ciTraceEveryLines` | `10000` | With `ciTraceLevel >= 1`: progress every this many lines; `0` = off |
 
 ### Verifying the table order
 
-The table order (`ciNewestFirst = 1`) is verified for periodic trends on a Plant SCADA
-server; for event trends it is not verified yet. To test, write a known pattern to a
+The table order (`ciNewestFirst = 1`) is verified for periodic and event trends on
+Plant SCADA servers. To test it on another version, write a known pattern to a
 test trend (10 s period):
 
 ```cicode

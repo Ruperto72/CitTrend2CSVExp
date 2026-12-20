@@ -17,12 +17,13 @@
 
 - [x] Table order of `TrnSetTable` (periodic): `ciNewestFirst = 1` verified
   2026-12-17 with a real batch import (values at the correct times).
-- [ ] Table order of `TrnEventSetTableMS` (event) with `TrnImportCSVTest`
-  (`ciNewestFirst`, see README). If the result is "3, 2, 1 at the correct times",
-  the table must be passed oldest first for event trends.
+- [x] Table order of `TrnEventSetTableMS` (event): `ciNewestFirst = 1` works
+  (verified 2026-12-20 with real imports on the customer's servers).
 - [x] Signature `TrnSetTable(Tag, Time, Period, Length, Table, Milliseconds)`:
   works (verified 2026-12-17).
-- [ ] Signature `TrnEventSetTableMS(Tag, EventNo, Period, Length, Table, TimeTable, MSTable)`.
+- [x] Signature `TrnEventSetTableMS(Tag, EventNo, Period, Length, Table, TimeTable, MSTable)`:
+  works (verified 2026-12-20).
+- [x] `.missing` marker: the existence check with `TrnGetPeriod` works (verified 2026-12-20).
 - [ ] Whether the `Period` argument of `TrnSetTable` accepts fractions of a second
   (sub-second trends).
 - [ ] What `TrnSetTable` does when the block spacing differs from the trend's
@@ -47,4 +48,4 @@
 - [ ] Automated tests with synthetic trend files (generator used during
   development was not kept in the project).
 - [ ] Larger import blocks (`ciBlockSize`, the six module arrays); the table order
-  is verified for periodic trends.
+  is verified for periodic and event trends.
