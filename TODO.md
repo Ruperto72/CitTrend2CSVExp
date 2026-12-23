@@ -24,6 +24,17 @@
 - [x] Signature `TrnEventSetTableMS(Tag, EventNo, Period, Length, Table, TimeTable, MSTable)`:
   works (verified 2026-12-20).
 - [x] `.missing` marker: the existence check with `TrnGetPeriod` works (verified 2026-12-20).
+- [ ] But on 2026-12-23 (import in the display client process) `TrnGetPeriod` returned
+  `0` with `err=300` for every trend, also for trends that accepted all writes. Check
+  the new "pending error discarded" value in the log: if it is 0, `TrnGetPeriod` really
+  fails there, and `.missing` markers written by that process may be wrong.
+- [ ] Stale error values: 16 files got `err=275` on the last block although `TrnSetTable`
+  returned `n` (no `.done` marker). Fixed by `_TrnErrTrap()` (discards the pending
+  error before each trapped call); verify that `IsError()` resets the value and that
+  those files now get `.done`.
+- [ ] Data missing in some trends after a point in time (e.g. `1006_AS5_KB2_VME1_GT4T`
+  after 2026-11-26 13:20) although the import log shows every block written
+  (`ret = n`, `err=0`) to the end of the file. Check the trend server's syslog.
 - [ ] Whether the `Period` argument of `TrnSetTable` accepts fractions of a second
   (sub-second trends).
 - [ ] What `TrnSetTable` does when the block spacing differs from the trend's

@@ -162,7 +162,7 @@ MODULE variables in the "Settings" section at the top of `TrnImportCSV.ci`
 | `ciAbortAfterFailedBlocks` | `3` | Abort a file after this many consecutive failed blocks; `0` = never |
 | `ciSkipImported` | `1` | Skip files with a `.done` or `.missing` marker, write `.done` after a complete import |
 | `ciMarkMissingTrend` | `1` | Write `<file>.missing` if nothing could be written and the trend tag does not exist (needs `ciSkipImported = 1`); files with a `.missing` marker are skipped like `.done` files |
-| `ciTraceLevel` | `1` | `0` = summaries and errors, `1` = + start, folders, progress, first block per file, `2` = + every block and the first skipped lines per file |
+| `ciTraceLevel` | `1` | `0` = summaries and errors, `1` = + start, folders, progress, effective time limits, the trend's period, first skipped line per reason, first and last block and written time range per file, `2` = + every block and the first skipped lines per file |
 | `ciTraceEveryLines` | `10000` | With `ciTraceLevel >= 1`: progress every this many lines; `0` = off |
 
 ### Verifying the table order

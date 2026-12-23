@@ -74,8 +74,9 @@ MODULE INT    ciSkipImported = 1;
 // Delete *.missing to try those files again.
 MODULE INT    ciMarkMissingTrend = 1;
 // Trace output (Kernel via TraceMsg and syslog via ErrLog):
-// 0 = summaries and errors only, 1 = + start, folders, progress and the first block of each file,
-// 2 = + every block write and the first ciMaxLoggedErrors skipped lines per file.
+// 0 = summaries and errors only, 1 = + start, folders, progress, effective time limits, the trend's
+// period, the first skipped line per reason, the first and last block and the written time range
+// of each file, 2 = + every block write and the first ciMaxLoggedErrors skipped lines per file.
 MODULE INT    ciTraceLevel = 1;
 // With ciTraceLevel >= 1: log progress every this many lines of a file.
 MODULE INT    ciTraceEveryLines = 10000;
@@ -114,6 +115,14 @@ MODULE INT  maOutTime[1000];
 MODULE INT  maOutMS[1000];
 
 MODULE STRING msBlockFirstLine = "";
+MODULE STRING msBlockLastLine = "";
+MODULE INT    mbFinalFlush = 0;
+
+// Time range per file: first/last valid sample in the file, first/last sample written
+MODULE STRING msFirstSample = "";
+MODULE STRING msLastSample = "";
+MODULE STRING msFirstWritten = "";
+MODULE STRING msLastWritten = "";
 
 // Counters per file
 MODULE INT  miOk = 0;
@@ -157,13 +166,35 @@ FUNCTION _TrnTrace(INT iLevel, STRING sMsg)
 END
 
 
-// Level 2: logs a skipped line with its reason (at most ciMaxLoggedErrors per file).
+// Logs a skipped line with its reason: level 1 the first line per reason (iCount = 1),
+// level 2 the first ciMaxLoggedErrors lines per file.
 PRIVATE
-FUNCTION _TrnTraceSkip(STRING sReason, STRING sLine)
+FUNCTION _TrnTraceSkip(STRING sReason, STRING sLine, INT iCount)
+    IF iCount = 1 AND ciTraceLevel = 1 THEN
+        _TrnTrace(1, "line " + IntToStr(miLines) + " first skipped (" + sReason + "): " + sLine);
+    END
     IF ciTraceLevel >= 2 AND miTracedSkips < ciMaxLoggedErrors THEN
         miTracedSkips = miTracedSkips + 1;
         _TrnTrace(2, "line " + IntToStr(miLines) + " skipped (" + sReason + "): " + sLine);
     END
+END
+
+
+// Date and time of a Cicode time for the log.
+PRIVATE
+STRING FUNCTION _TrnTimeStr(INT iTime)
+    RETURN TimeToStr(iTime, 3) + " " + TimeToStr(iTime, 1);
+END
+
+
+// Enables error trapping (ErrSet(1)) and discards a pending error value, so that the
+// IsError() after the next call reports only that call. Some functions (e.g. FileReadLn
+// at the end of a file) leave an error value behind without halting the task; seen as
+// err=275 after a successful TrnSetTable. Returns the discarded value.
+PRIVATE
+INT FUNCTION _TrnErrTrap()
+    ErrSet(1);
+    RETURN IsError();
 END
 
 
@@ -174,7 +205,7 @@ INT FUNCTION _TrnFileOpen(STRING sPath, STRING sMode)
     INT hFile;
     INT iErr;
 
-    ErrSet(1);
+    _TrnErrTrap();
     hFile = FileOpen(sPath, sMode);
     iErr = IsError();
     ErrSet(0);
@@ -211,7 +242,7 @@ INT FUNCTION _TrnParseTime(STRING sVal)
     ELSE
         sDate = sVal;
     END
-    ErrSet(1);
+    _TrnErrTrap();
     iTime = StrToDate(sDate) + StrToTime(sClock);
     iErr = IsError();
     ErrSet(0);
@@ -312,7 +343,7 @@ INT FUNCTION _TrnCsvParse(STRING sLine)
         RETURN ciParseBadTime;
     END
 
-    ErrSet(1);
+    _TrnErrTrap();
     miTime = StrToDate(sDate) + StrToTime(sTime);
     iErr = IsError();
     ErrSet(0);
@@ -320,7 +351,7 @@ INT FUNCTION _TrnCsvParse(STRING sLine)
         RETURN ciParseBadTime;
     END
 
-    ErrSet(1);
+    _TrnErrTrap();
     mrValue = StrToReal(sVal);
     iErr = IsError();
     ErrSet(0);
@@ -336,23 +367,23 @@ PRIVATE
 INT FUNCTION _TrnCheckSample(STRING sLine)
     IF mbHasMin AND mrValue < crMinValue THEN
         miSkipValueRange = miSkipValueRange + 1;
-        _TrnTraceSkip("below crMinValue", sLine);
+        _TrnTraceSkip("below crMinValue", sLine, miSkipValueRange);
         RETURN 0;
     END
     IF mbHasMax AND mrValue > crMaxValue THEN
         miSkipValueRange = miSkipValueRange + 1;
-        _TrnTraceSkip("above crMaxValue", sLine);
+        _TrnTraceSkip("above crMaxValue", sLine, miSkipValueRange);
         RETURN 0;
     END
     IF (mbHasEarliest AND miTime < miEarliest) OR (mbHasLatest AND miTime > miLatest) THEN
         miSkipTimeRange = miSkipTimeRange + 1;
-        _TrnTraceSkip("outside csEarliest/csLatest", sLine);
+        _TrnTraceSkip("outside csEarliest/csLatest", sLine, miSkipTimeRange);
         RETURN 0;
     END
     IF ciCheckTimeOrder AND mbHasLast THEN
         IF miTime < miLastTime OR (miTime = miLastTime AND miMS <= miLastMS) THEN
             miSkipOrder = miSkipOrder + 1;
-            _TrnTraceSkip("not later than previous sample", sLine);
+            _TrnTraceSkip("not later than previous sample", sLine, miSkipOrder);
             RETURN 0;
         END
     END
@@ -371,6 +402,7 @@ FUNCTION _TrnFlush(STRING sTag, INT bEventTrend)
     INT  j;
     INT  iErr;
     INT  iRet;
+    INT  iStale;
     REAL rPeriod;
 
     n = miBufCount;
@@ -395,7 +427,7 @@ FUNCTION _TrnFlush(STRING sTag, INT bEventTrend)
         rPeriod = 0;
     END
 
-    ErrSet(1);
+    iStale = _TrnErrTrap();
     IF bEventTrend THEN
         iRet = TrnEventSetTableMS(sTag, 0, 0, n, maOutValue, maOutTime, maOutMS);
     ELSE
@@ -405,6 +437,10 @@ FUNCTION _TrnFlush(STRING sTag, INT bEventTrend)
     ErrSet(0);
 
     miBlocks = miBlocks + 1;
+    IF iStale <> 0 THEN
+        _TrnTrace(1, sTag + " block " + IntToStr(miBlocks) + ": pending error " + IntToStr(iStale)
+                  + " discarded before the write");
+    END
     IF iErr <> 0 THEN
         miFailed = miFailed + n;
         miFailedBlocks = miFailedBlocks + 1;
@@ -414,14 +450,23 @@ FUNCTION _TrnFlush(STRING sTag, INT bEventTrend)
                    + " samples starting at line: " + msBlockFirstLine);
         END
     ELSE
+        IF miOk = 0 THEN
+            msFirstWritten = msBlockFirstLine;
+        END
+        msLastWritten = msBlockLastLine;
         miOk = miOk + n;
         miConsecFailed = 0;
     END
 
+    IF mbFinalFlush AND miBlocks > 1 THEN
+        _TrnTrace(1, sTag + " last block " + IntToStr(miBlocks) + ": n=" + IntToStr(n) + " period=" + RealToStr(rPeriod, 0, 3)
+                  + " ret=" + IntToStr(iRet) + " err=" + IntToStr(iErr) + " first line: " + msBlockFirstLine
+                  + " last line: " + msBlockLastLine);
+    END
     IF miBlocks = 1 THEN
         _TrnTrace(1, sTag + " first block: n=" + IntToStr(n) + " period=" + RealToStr(rPeriod, 0, 3)
                   + " event=" + IntToStr(bEventTrend) + " ret=" + IntToStr(iRet) + " err=" + IntToStr(iErr)
-                  + " first line: " + msBlockFirstLine);
+                  + " first line: " + msBlockFirstLine + " last line: " + msBlockLastLine);
     ELSE
         _TrnTrace(2, sTag + " block " + IntToStr(miBlocks) + ": n=" + IntToStr(n) + " period=" + RealToStr(rPeriod, 0, 3)
                   + " ret=" + IntToStr(iRet) + " err=" + IntToStr(iErr) + " first line: " + msBlockFirstLine);
@@ -468,6 +513,7 @@ FUNCTION _TrnAppend(STRING sTag, INT bEventTrend, STRING sLine)
     maBufTime[miBufCount]  = miTime;
     maBufMS[miBufCount]    = miMS;
     miBufCount = miBufCount + 1;
+    msBlockLastLine = sLine;
 END
 
 
@@ -490,6 +536,11 @@ FUNCTION _TrnResetCounters()
     miBufCount = 0;
     miBufSpacingMs = 0;
     mbHasLast = 0;
+    mbFinalFlush = 0;
+    msFirstSample = "";
+    msLastSample = "";
+    msFirstWritten = "";
+    msLastWritten = "";
 END
 
 
@@ -588,13 +639,15 @@ END
 PRIVATE
 INT FUNCTION _TrnTrendError(STRING sTag)
     INT  iErr;
+    INT  iStale;
     REAL rPeriod;
 
-    ErrSet(1);
+    iStale = _TrnErrTrap();
     rPeriod = TrnGetPeriod(sTag);
     iErr = IsError();
     ErrSet(0);
-    _TrnTrace(1, sTag + " existence check: TrnGetPeriod=" + RealToStr(rPeriod, 0, 3) + " err=" + IntToStr(iErr));
+    _TrnTrace(1, sTag + " existence check: TrnGetPeriod=" + RealToStr(rPeriod, 0, 3) + " err=" + IntToStr(iErr)
+              + " (pending error discarded before: " + IntToStr(iStale) + ")");
     RETURN iErr;
 END
 
@@ -651,6 +704,16 @@ INT FUNCTION _TrnImportFile(STRING sFile, STRING sTag, INT bEventTrend)
               + ") csLatest='" + csLatest + "' (empty = now + 1 day) event=" + IntToStr(bEventTrend)
               + " ciNewestFirst=" + IntToStr(ciNewestFirst) + " ciBlockSize=" + IntToStr(ciBlockSize));
     _TrnResetCounters();
+    IF ciTraceLevel >= 1 THEN
+        IF mbHasEarliest THEN
+            _TrnTrace(1, sTag + " samples accepted from " + _TrnTimeStr(miEarliest) + " to " + _TrnTimeStr(miLatest)
+                      + " (server time now " + _TrnTimeStr(TimeCurrent()) + ")");
+        ELSE
+            _TrnTrace(1, sTag + " samples accepted up to " + _TrnTimeStr(miLatest)
+                      + " (server time now " + _TrnTimeStr(TimeCurrent()) + ")");
+        END
+        _TrnTrendError(sTag);
+    END
 
     WHILE NOT FileEOF(hFile) AND miAbort = 0 AND bAborted = 0 DO
         sLine = _TrnCsvChomp(FileReadLn(hFile));
@@ -659,29 +722,34 @@ INT FUNCTION _TrnImportFile(STRING sFile, STRING sTag, INT bEventTrend)
 
         SELECT CASE iParse
         CASE 1      // ciParseOk
+            IF msFirstSample = "" THEN
+                msFirstSample = sLine;
+            END
+            msLastSample = sLine;
             IF _TrnCheckSample(sLine) THEN
                 _TrnAppend(sTag, bEventTrend, sLine);
             END
         CASE -1     // ciParseNaGated
             miSkipNaGated = miSkipNaGated + 1;
+            _TrnTraceSkip("NA/GATED", sLine, miSkipNaGated);
         CASE -2     // ciParseFormat
             miSkipFormat = miSkipFormat + 1;
-            _TrnTraceSkip("malformed", sLine);
+            _TrnTraceSkip("malformed", sLine, miSkipFormat);
         CASE -3     // ciParseBadTime
             miSkipBadTime = miSkipBadTime + 1;
-            _TrnTraceSkip("invalid time, check the server's date format", sLine);
+            _TrnTraceSkip("invalid time, check the server's date format", sLine, miSkipBadTime);
         CASE -4     // ciParseNanInf
             IF ciSkipNanInf THEN
                 miSkipNanInf = miSkipNanInf + 1;
             ELSE
                 miSkipFormat = miSkipFormat + 1;
-                _TrnTraceSkip("NaN/INF", sLine);
+                _TrnTraceSkip("NaN/INF", sLine, miSkipFormat);
             END
         END SELECT
 
         IF ciTraceEveryLines > 0 AND (miLines MOD ciTraceEveryLines) = 0 THEN
             _TrnTrace(1, sTag + " " + IntToStr(miLines) + " lines, written=" + IntToStr(miOk)
-                      + " failed=" + IntToStr(miFailed) + " buffered=" + IntToStr(miBufCount));
+                      + " failed=" + IntToStr(miFailed) + " buffered=" + IntToStr(miBufCount) + " at: " + sLine);
         END
 
         IF ciAbortAfterFailedBlocks > 0 AND miConsecFailed >= ciAbortAfterFailedBlocks THEN
@@ -692,7 +760,9 @@ INT FUNCTION _TrnImportFile(STRING sFile, STRING sTag, INT bEventTrend)
     END
 
     IF miAbort = 0 AND bAborted = 0 THEN
+        mbFinalFlush = 1;
         _TrnFlush(sTag, bEventTrend);
+        mbFinalFlush = 0;
     END
     miBufCount = 0;
 
@@ -700,6 +770,8 @@ INT FUNCTION _TrnImportFile(STRING sFile, STRING sTag, INT bEventTrend)
 
     _TrnLog("TrnImportCSV: " + sTag + " done, lines=" + IntToStr(miLines) + " blocks=" + IntToStr(miBlocks)
            + " written=" + IntToStr(miOk) + " failed=" + IntToStr(miFailed) + " skipped:" + _TrnSkipReport());
+    _TrnTrace(1, sTag + " samples in file: " + msFirstSample + " .. " + msLastSample);
+    _TrnTrace(1, sTag + " samples written: " + msFirstWritten + " .. " + msLastWritten);
     IF ciSkipImported AND ciMarkMissingTrend AND miAbort = 0 AND miOk = 0 AND miFailedBlocks > 0 THEN
         iErr = _TrnTrendError(sTag);
         IF iErr <> 0 THEN
